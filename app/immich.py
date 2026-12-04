@@ -102,8 +102,6 @@ class ImmichClient:
     def upload(self, file_path: Path, device_id: str = 'shoebox') -> str:
         stat = file_path.stat()
         mime = mimetypes.guess_type(file_path.name)[0] or 'application/octet-stream'
-        if not mime.startswith(('image/',)):
-            mime = 'image/' + mime
         data = {
             'deviceAssetId': f'{file_path.name}-{int(stat.st_mtime)}-{stat.st_size}',
             'deviceId': device_id,

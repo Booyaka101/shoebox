@@ -395,3 +395,75 @@ def test_resume_interrupted_job_processes_the_rest(client, tmp_path):
 def test_get_job_rejects_traversal_ids(client):
     for bad in ('../x', 'a\\b', '.hidden'):
         assert client.get('/pairs', params={'job_id': bad}).status_code == 404
+
+
+def test_reveal_rejects_traversal_job_id(client):
+    for bad in ('../x', 'a\\b', '.hidden'):
+        r = client.post('/reveal', json={'job_id': bad, 'target': 'export'})
+        assert r.status_code == 404
+
+
+def test_export_includes_contact_sheet_when_present(client, tmp_path):
+    folder = _fake_folder(tmp_path)
+    job_id = client.post('/jobs', json={'folder': str(folder), 'preset': 'low'}).json()['job_id']
+    _wait_status(client, job_id, ('done',), timeout=30)
+    assert client.post('/contactsheet', json={'job_id': job_id}).status_code == 200
+    r = client.post('/export', json={'job_id': job_id})
+    assert r.status_code == 200
+    export_dir = Path(app_main.RESULTS_DIR) / job_id / 'export'
+    assert (export_dir / 'contact-sheet.pdf').is_file()
+
+
+def test_rerun_updates_summary_and_pairs_cache_buster(client, tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+
+    folder = _fake_folder(tmp_path)
+    job_id = client.post('/jobs', json={'folder': str(folder), 'preset': 'low'}).json()['job_id']
+    _wait_status(client, job_id, ('done',), timeout=30)
+
+    # Mark the single result as flagged so rerun clears it
+    job = app_main.JOBS[job_id]
+    job['results'][0]['flags'] = ['sharpness dropped more than 15%']
+    job['summary']['flagged'] = 1
+
+    def _clean_rerun(paths, preset, colorize, upscale_bg, sink, **kwargs):
+        img = np.zeros((8, 8, 3), dtype='uint8')
+        meta = {
+            'source_hash': 'f' * 64, 'models': {'colorize': None,
+            'face_restore': 'x', 'bg_upscale': None}, 'preset': preset,
+            'w': 0.5, 'w_final': 0.5, 'face_count_in': 0, 'face_count_out': 0,
+            'sharpness_in': 1.0, 'sharpness_out': 1.0, 'errors': [], 'flags': [],
+        }
+        ok, buf = cv2.imencode('.png', img)
+        sink(paths[0].name, paths[0].stem, '.png', 'f' * 64, meta, buf.tobytes())
+        return [{'name': paths[0].name, 'status': 'done', 'src_hash': 'f' * 64, 'meta': meta}]
+
+    monkeypatch.setattr(app_main.pipeline, 'run_pipeline', _clean_rerun)
+    r = client.post('/rerun', json={'job_id': job_id, 'name': 'a.jpg'})
+    assert r.status_code == 200
+    assert r.json()['preset'] == 'balanced'
+    st = client.get('/status', params={'job_id': job_id}).json()['job']
+    assert st['summary']['flagged'] == 0
+    pairs = client.get('/pairs', params={'job_id': job_id}).json()['pairs']
+    assert '&v=' in pairs[0]['after']
+
+
+def test_saved_job_omits_pause_and_resume_preserves_total(client, tmp_path):
+    folder = _make_folder(client, tmp_path, 4)
+    job_id = client.post('/jobs', json={'folder': str(folder), 'preset': 'low'}).json()['job_id']
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        job = client.get('/status', params={'job_id': job_id}).json()['job']
+        if job and (job.get('stage_done') or 0) >= 1:
+            break
+        time.sleep(0.05)
+    client.post('/pause', json={'job_id': job_id})
+    _wait_status(client, job_id, ('paused',), timeout=20)
+    saved = json.loads((Path(app_main.RESULTS_DIR) / job_id / 'job.json').read_text(encoding='utf-8'))
+    assert 'pause' not in saved and 'cancel' not in saved
+
+    client.post('/resume', json={'job_id': job_id})
+    done_job = _wait_status(client, job_id, ('done',), timeout=30)
+    assert done_job['total'] == 4
+    assert done_job['summary']['restored'] == 4

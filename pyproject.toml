@@ -24,7 +24,10 @@ classifiers = [
 dynamic = ["dependencies", "version"]
 
 [project.urls]
-Documentation = "https://github.com/shoebox-restorer/shoebox#readme"
+Homepage = "https://github.com/Booyaka101/shoebox"
+Documentation = "https://github.com/Booyaka101/shoebox#readme"
+Repository = "https://github.com/Booyaka101/shoebox"
+Issues = "https://github.com/Booyaka101/shoebox/issues"
 
 [project.scripts]
 shoebox = "app.main:main"

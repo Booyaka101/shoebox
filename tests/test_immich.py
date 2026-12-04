@@ -171,3 +171,26 @@ def test_retry_queue_is_drained_on_next_push(server, reset_mock, tmp_path):
     assert uploaded == 1, 'queued file should be retried and succeed'
     assert 'bad_restored.jpg' in received
     assert failed == 0 and not queue.exists()
+
+
+def test_upload_unknown_extension_keeps_valid_mime(server, reset_mock, tmp_path):
+    weird = _photo(tmp_path, 'scan.unknownext', b'DATA')
+    captured = {}
+
+    class SpySession:
+        headers = {}
+
+        def post(self, url, data=None, files=None, timeout=None):
+            captured['mime'] = data['mimeType']
+
+            class Resp:
+                status_code = 201
+
+                def json(self):
+                    return {'id': 'asset-99'}
+
+            return Resp()
+
+    client = ImmichClient(server, 'key', session=SpySession())
+    assert client.upload(weird) == 'asset-99'
+    assert captured['mime'] == 'application/octet-stream'

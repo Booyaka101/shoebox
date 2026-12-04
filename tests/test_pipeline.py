@@ -262,3 +262,38 @@ def test_preset_ladder():
     assert pipeline.next_preset('low') == 'balanced'
     assert pipeline.next_preset('balanced') == 'max'
     assert pipeline.next_preset('max') == 'max'
+
+
+def test_bg_upscale_without_faces_unit():
+    """Landscapes or scans with zero detected faces must still be upscaled 2x
+    when background upscaling is enabled."""
+    import numpy as np
+
+    class EmptyHelper:
+        face_detector = None
+        cropped_faces = []
+
+        def clean_all(self):
+            pass
+
+        def set_upscale_factor(self, _factor):
+            pass
+
+        def read_image(self, _img):
+            pass
+
+        def get_face_landmarks_5(self, **_kwargs):
+            return 0
+
+        def align_warp_face(self):
+            pass
+
+    class FakeUpsampler:
+        def enhance(self, img, outscale=2):
+            h, w = img.shape[:2]
+            return np.zeros((h * outscale, w * outscale, 3), dtype=img.dtype), None
+
+    info = {'name': 'landscape.jpg', '_img': np.zeros((16, 24, 3), dtype=np.uint8)}
+    pipeline._restore_one(info, EmptyHelper(), None, FakeUpsampler(), 'cpu', 0.5, True)
+    assert info['_final'].shape == (32, 48, 3)
+    assert info['errors'] == []

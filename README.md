@@ -60,22 +60,17 @@ rest into the same job) and several folders can be **queued** — they run
 one at a time in submission order, so you can line up an evening of
 shoeboxes before bed. Old jobs can be deleted from the history dropdown.
 
-If the app is closed mid-run, the job shows up as *interrupted* on the next
-start with a **Resume** button — shoebox works out which photos never
-finished and processes only those. Every past job in the history dropdown
-stays openable (gallery, export, contact sheet, Immich push) across
-restarts.
-
 Each photo is written to disk the moment it finishes, so closing the app
-mid-job keeps the work — the job shows up as *interrupted* on the next
-start and everything else keeps working. Memory use stays flat no matter
-how large the folder is. The **Previous jobs** dropdown reopens any past
-job's gallery.
+mid-run keeps the work. On the next start the job shows up as *interrupted*
+with a **Resume** button, and shoebox works out which photos never finished
+and processes only those. Every past job in the **Previous jobs** dropdown
+stays openable (gallery, export, contact sheet, Immich push) across restarts,
+and memory use stays flat no matter how large the folder is.
 
-Restored JPEGs and TIFFs keep the source photo's EXIF (dates, camera, GPS —
-Immich timelines stay intact), minus the orientation tag, which is baked
-into the pixels by the restore. Outputs of PNG/TIFF/BMP/WebP inputs are
-written as PNG and carry no EXIF.
+Restored JPEGs keep the source photo's EXIF (dates, camera, GPS, so Immich
+timelines stay intact), minus the orientation tag, which is baked into the
+pixels by the restore. PNG, TIFF, BMP, and WebP inputs are written as PNG
+for browser viewing and carry no EXIF.
 
 A real run (the five LOC sample photos in `examples/loc-families/`, plus a
 corrupt file) on an RTX 4090, balanced preset, colorize and 2x upscale on:
@@ -172,7 +167,7 @@ before selling anything built on it.
   colorization and (optionally) upscaling
 - Very large TIFFs decode to 8-bit; photos above 24 megapixels trigger a
   slow-run warning, and RealESRGAN's tiled pass still needs its time
-- PNG, BMP and WebP outputs carry no EXIF (JPEG and TIFF do)
+- PNG, TIFF, BMP, and WebP inputs are written as PNG and carry no EXIF (JPEG outputs keep EXIF)
 - On GPU-less machines everything works but slowly
 - The QA face-count check is a heuristic: profile faces lost in restoration
   are flagged even when the result looks fine to a human
