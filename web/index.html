@@ -524,12 +524,11 @@ function card(pair, queued) {
   if (slider) {
     const apply = () => { wrap.style.setProperty('--split', slider.value + '%'); };
     slider.oninput = apply; apply();
+    wrap.addEventListener('dblclick', () => openLightbox(pair.name));
   } else {
     wrap.style.setProperty('--split', '0%');
+    wrap.addEventListener('click', () => openLightbox(pair.name));
   }
-  // the range input covers the image, so the lightbox opens on double-click
-  // or the View button — a single click must stay a compare drag
-  wrap.addEventListener('dblclick', () => openLightbox(pair.name));
   const viewBtn = div.querySelector('.viewlarge');
   viewBtn.onclick = () => openLightbox(pair.name);
   const btn = div.querySelector('.rerun');
@@ -639,7 +638,10 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeLightbox();
   else if (e.key === 'ArrowLeft') lbStep(-1);
   else if (e.key === 'ArrowRight') lbStep(1);
-  else if (e.key === ' ') { e.preventDefault(); setSplit($('lb_range').value === '0' ? 100 : 0); }
+  else if (e.key === ' ') {
+    e.preventDefault();
+    if (lbPair() && lbPair().before) setSplit($('lb_range').value === '0' ? 100 : 0);
+  }
 });
 
 $('export').onclick = async () => {
