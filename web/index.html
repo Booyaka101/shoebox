@@ -213,10 +213,16 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-let jobId = null, pollTimer = null, running = false;
+let jobId = null, currentJob = null, pollTimer = null, running = false;
 let displayPairs = [], renderedCards = new Map(), currentFilter = 'all';
 
 function show(el, on) { el.classList.toggle('hidden', !on); }
+
+function escHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => (
+    {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]
+  ));
+}
 
 async function api(path, body) {
   const opts = body ? {method:'POST', headers:{'Content-Type':'application/json'},
@@ -360,7 +366,9 @@ async function poll() {
   $('s_restored').textContent = sum.restored;
   $('s_flagged').textContent = sum.flagged;
   $('s_skipped').textContent = sum.skipped;
-  if (sum.cancelled) { show($('s_cancelled_wrap'), true); $('s_cancelled').textContent = sum.cancelled; }
+  show($('s_cancelled_wrap'), Boolean(sum.cancelled));
+  if (sum.cancelled) $('s_cancelled').textContent = sum.cancelled;
+  currentJob = job;
   const elapsed = ((job.finished || Date.now()/1000) - (job.started || Date.now()/1000)) || 0;
   let eta = '';
   if (active && job.done > 0 && job.total > job.done) {
@@ -409,13 +417,24 @@ function renderGallery(pairs, summary) {
     seen.add(pair.name);
     const el = card(pair, false);
     const old = renderedCards.get(pair.name);
-    if (old) gal.replaceChild(el, old); else gal.appendChild(el);
+    if (old) gal.replaceChild(el, old);
+    else gal.appendChild(el);
     renderedCards.set(pair.name, el);
   }
   // drop cards for photos that vanished (e.g. deleted job)
   for (const [name, el] of [...renderedCards]) {
     if (!seen.has(name)) { el.remove(); renderedCards.delete(name); }
   }
+  // keep DOM order aligned with sorted pairs during live updates
+  for (const pair of pairs) {
+    const el = renderedCards.get(pair.name);
+    if (el) gal.appendChild(el);
+  }
+  const flaggedCount = pairs.filter(p => p.flags && p.flags.length).length;
+  const cleanCount = pairs.length - flaggedCount;
+  $('tab_all').textContent = `All (${pairs.length})`;
+  $('tab_clean').textContent = `Clean (${cleanCount})`;
+  $('tab_flagged').textContent = `Flagged (${flaggedCount})`;
   applyFilter();
   show($('review'), pairs.length > 0);
 }
@@ -448,8 +467,16 @@ function renderQueueAndNotes(job) {
 }
 
 async function renderDone(job) {
+  currentJob = job;
   loadHistory();
   show($('out'), true);
+  if (job && job.summary) {
+    $('s_restored').textContent = job.summary.restored || 0;
+    $('s_flagged').textContent = job.summary.flagged || 0;
+    $('s_skipped').textContent = job.summary.skipped || 0;
+    show($('s_cancelled_wrap'), Boolean(job.summary.cancelled));
+    if (job.summary.cancelled) $('s_cancelled').textContent = job.summary.cancelled;
+  }
   let p;
   try { p = await api('/pairs?job_id=' + job.id); } catch (e) { return; }
   renderGallery(p.pairs, p.summary);
@@ -462,20 +489,20 @@ function card(pair, queued) {
   const flagged = pair.flags && pair.flags.length;
   div.dataset.status = flagged ? 'flagged' : 'clean';
   const chips = flagged
-    ? pair.flags.map(f => `<span class="chip">${f}</span>`).join('')
+    ? pair.flags.map(f => `<span class="chip">${escHtml(f)}</span>`).join('')
     : '<span class="chip clean">clean</span>';
   div.innerHTML = `
     <div class="imgwrap">
-      <img class="before" loading="lazy" src="${pair.before}" alt="original">
-      <img class="after" loading="lazy" src="${pair.after}" alt="restored">
+      <img class="before" loading="lazy" src="${escHtml(pair.before)}" alt="original">
+      <img class="after" loading="lazy" src="${escHtml(pair.after)}" alt="restored">
       <span class="tag before">original</span><span class="tag after">restored</span>
       <div class="divider"></div>
       <input type="range" min="0" max="100" value="50" aria-label="compare slider">
     </div>
     <div class="body">
-      <div class="name">${pair.name}</div>
+      <div class="name">${escHtml(pair.name)}</div>
       <div>${chips}</div>
-      <div class="kv">${metaLine(pair.meta)}</div>
+      <div class="kv">${escHtml(metaLine(pair.meta))}</div>
       <button class="viewlarge" style="margin-top:6px">View large</button>
       ${queued ? '<button class="rerun" style="margin-top:6px">Re-run at higher fidelity</button>' : ''}
     </div>`;
@@ -495,7 +522,9 @@ function card(pair, queued) {
     try {
       const r = await api('/rerun', {job_id: jobId, name: pair.name});
       btn.textContent = `done — now ${r.preset}`;
-      refreshFromPairs().then(() => renderQueueAndNotes({skipped: [], cancelled: []}));
+      const st = await api('/status?job_id=' + jobId).catch(() => null);
+      if (st && st.job) await renderDone(st.job);
+      else await refreshFromPairs().then(() => renderQueueAndNotes(currentJob || {skipped: [], cancelled: []}));
     } catch (err) { btn.textContent = err.message; btn.disabled = false; }
   };
   return div;
@@ -513,11 +542,23 @@ for (const tab of document.querySelectorAll('.tab')) {
 }
 
 // ---- lightbox ----
-let lbIndex = -1;
-function lbPair() { return displayPairs[lbIndex] || null; }
+let lbList = [], lbIndex = -1;
+function lbPair() { return lbList[lbIndex] || null; }
+
+function visiblePairs() {
+  if (currentFilter === 'clean') return displayPairs.filter(p => !(p.flags && p.flags.length));
+  if (currentFilter === 'flagged') return displayPairs.filter(p => p.flags && p.flags.length);
+  return displayPairs;
+}
 
 function openLightbox(name) {
-  lbIndex = displayPairs.findIndex(p => p.name === name);
+  const filtered = visiblePairs();
+  let idx = filtered.findIndex(p => p.name === name);
+  if (idx >= 0) { lbList = filtered; lbIndex = idx; }
+  else {
+    lbList = displayPairs;
+    lbIndex = displayPairs.findIndex(p => p.name === name);
+  }
   if (lbIndex < 0) return;
   $('lightbox').classList.add('open');
   showLb();
@@ -527,7 +568,8 @@ function showLb() {
   if (!pair) { closeLightbox(); return; }
   $('lb_before').src = pair.before;
   $('lb_after').src = pair.after;
-  $('lb_name').textContent = pair.name + (pair.flags && pair.flags.length
+  const pos = `${lbIndex + 1} / ${lbList.length}`;
+  $('lb_name').textContent = `${pos} · ${pair.name}` + (pair.flags && pair.flags.length
     ? ' — ' + pair.flags.join(' · ') : '');
   setSplit(50);
 }
@@ -540,8 +582,8 @@ function closeLightbox() {
   refreshFromPairs();
 }
 function lbStep(d) {
-  if (!displayPairs.length) return;
-  lbIndex = (lbIndex + d + displayPairs.length) % displayPairs.length;
+  if (!lbList.length) return;
+  lbIndex = (lbIndex + d + lbList.length) % lbList.length;
   showLb();
 }
 $('lb_close').onclick = closeLightbox;
@@ -637,8 +679,12 @@ $('deletejob').onclick = async () => {
 $('push').onclick = async () => {
   const msg = $('immichmsg');
   msg.textContent = 'pushing…';
+  const baseUrl = $('immich_url').value.trim();
+  if (baseUrl) {
+    try { localStorage.setItem('shoebox.immich_url', baseUrl); } catch (e) {}
+  }
   try {
-    const body = {job_id: jobId, base_url: $('immich_url').value.trim(),
+    const body = {job_id: jobId, base_url: baseUrl,
                   api_key: $('immich_key').value};
     const album = $('immich_album').value.trim();
     if (album) body.album_name = album;
@@ -647,6 +693,11 @@ $('push').onclick = async () => {
       (r.retry_queued ? `, ${r.retry_queued} QUEUED FOR RETRY — push again later` : '');
   } catch (e) { msg.textContent = e.message; }
 };
+
+try {
+  const savedUrl = localStorage.getItem('shoebox.immich_url');
+  if (savedUrl) $('immich_url').value = savedUrl;
+} catch (e) {}
 
 initStatus();
 loadHistory();

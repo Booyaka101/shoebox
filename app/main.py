@@ -105,7 +105,7 @@ def _save_job(job, job_dir=None):
         job_dir = _job_dir(job['id'])
     job_dir = Path(job_dir)
     job_dir.mkdir(parents=True, exist_ok=True)
-    snapshot = {k: v for k, v in job.items() if k != 'cancel'}
+    snapshot = {k: v for k, v in job.items() if k not in ('cancel', 'pause')}
     (job_dir / 'job.json').write_text(
         json.dumps(snapshot, indent=1, default=str), encoding='utf-8')
 
@@ -127,6 +127,7 @@ def _load_last_job():
         candidates.sort()
         job = candidates[-1][1]
         job.setdefault('cancel', {'flag': False})
+        job.setdefault('pause', {'flag': False})
         if job.get('status') in ('queued', 'running'):
             # the process died mid-job; nothing is running now
             job['status'] = 'interrupted'
@@ -216,20 +217,14 @@ def _run_job_thread(job, job_dir):
             job['status'] = 'error'
             job['warnings'].append(f'no supported images (jpg/png/tif/bmp/webp) in {folder}')
             return
-        job['total'] = len(paths)
-        job['status'] = 'running'
-        job['stage'] = 'starting'
-        job['remaining'] = []
         job['skipped'] = job.get('skipped', [])
         job['cancelled'] = job.get('cancelled', [])
         job['results'] = job.get('results', [])
         job['done'] = len(job['results'])
-
-        def progress(stage, done, total, current=None):
-            job['stage'], job['stage_done'], job['stage_total'] = stage, done, total
-            if current is not None:
-                job['current'] = current
-            _save_job(job, job_dir)
+        job['total'] = len(job['results']) + len(job['skipped']) + len(paths)
+        job['status'] = 'running'
+        job['stage'] = 'starting'
+        job['remaining'] = []
 
         infos = pipeline.run_pipeline(
             paths, job['preset'], job['colorize'], job['upscale_bg'],
@@ -368,8 +363,11 @@ def rerun(req: RerunRequest):
                 json.dumps(meta, indent=1), encoding='utf-8')
             written.update({'output': out_path.name, 'flags': meta.get('flags', [])})
 
-        infos = pipeline.run_pipeline([src], new_preset, job['colorize'],
-                                      job['upscale_bg'], sink=sink)
+        try:
+            infos = pipeline.run_pipeline([src], new_preset, job['colorize'],
+                                          job['upscale_bg'], sink=sink)
+        finally:
+            models.unload_all()
         info = infos[0]
         if info['status'] != 'done':
             raise HTTPException(500,
@@ -383,6 +381,10 @@ def rerun(req: RerunRequest):
         if entry:
             job['results'].remove(entry)
         job['results'].append(new_entry)
+        flagged = sum(1 for r in job['results'] if r['flags'])
+        job['summary'] = {'restored': len(job['results']), 'flagged': flagged,
+                          'skipped': len(job.get('skipped', [])),
+                          'cancelled': len(job.get('cancelled', []))}
         job['rerun'] = {'name': req.name, 'from': current_preset, 'to': new_preset,
                         'at': time.time()}
         _save_job(job, job_dir)
@@ -485,11 +487,13 @@ def pairs(job_id: str = None):
                 meta = json.loads(sidecar_path.read_text(encoding='utf-8'))
             except ValueError:
                 meta = {'errors': ['sidecar unreadable']}
+        out_file = restored_dir / Path(entry['output']).name
+        ver = f'&v={out_file.stat().st_mtime_ns}' if out_file.is_file() else ''
         out.append({
             'name': entry['name'],
             # quote() not quote_plus: spaces stay readable, & and # are escaped
             'before': f'/img/before?job_id={job["id"]}&name={quote(Path(entry["name"]).name)}',
-            'after': f'/img/after?job_id={job["id"]}&name={quote(Path(entry["output"]).name)}',
+            'after': f'/img/after?job_id={job["id"]}&name={quote(Path(entry["output"]).name)}{ver}',
             'flags': entry['flags'],
             'meta': meta,
         })
@@ -543,6 +547,9 @@ def export(req: ExportRequest):
             if sidecar.is_file():
                 shutil.copy2(sidecar, export_dir / sidecar.name)
             copied += 1
+    contact_sheet = job_dir / 'contact-sheet.pdf'
+    if contact_sheet.is_file():
+        shutil.copy2(contact_sheet, export_dir / contact_sheet.name)
     return {'exported': copied, 'to': str(export_dir)}
 
 
@@ -578,17 +585,20 @@ class RevealRequest(BaseModel):
 
 @app.post('/reveal')
 def reveal(req: RevealRequest):
-    """Open a job's folder in Windows Explorer (path pinned under results/)."""
+    """Open a job's folder in the system file manager (path pinned under results/)."""
     import subprocess
+    import sys
     if req.target not in ('export', 'restored'):
         raise HTTPException(400, "target must be 'export' or 'restored'")
-    job_dir = _job_dir(req.job_id).resolve()
+    job = _get_job(req.job_id)
+    job_dir = _job_dir(job['id']).resolve()
     target = (job_dir / req.target).resolve()
-    if not str(target).startswith(str(job_dir)):
+    if not target.is_relative_to(job_dir):
         raise HTTPException(400, 'bad target')
     if not target.is_dir():
         raise HTTPException(404, f'{req.target} folder does not exist yet')
-    subprocess.Popen(['explorer', str(target)])
+    cmd = 'explorer' if sys.platform == 'win32' else ('open' if sys.platform == 'darwin' else 'xdg-open')
+    subprocess.Popen([cmd, str(target)])
     return {'opened': str(target)}
 
 

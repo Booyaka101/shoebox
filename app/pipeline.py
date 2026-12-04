@@ -24,6 +24,7 @@ unprocessed ones as status 'cancelled' rather than failing them.
 import hashlib
 import io
 import logging
+import tempfile
 import threading
 from pathlib import Path
 
@@ -174,7 +175,8 @@ def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
     w = presets['w']
     render_factor = presets['render_factor']
 
-    # stage 0: read + measure inputs
+    # stage 0: read + measure inputs (drop pixel buffers immediately so RAM
+    # stays flat regardless of folder size)
     infos = []
     for i, path in enumerate(paths):
         report('reading', i, len(paths))
@@ -186,6 +188,7 @@ def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
             'errors': [],
             'status': 'pending',
             'exif': source_exif(path),
+            '_path': path,
         }
         try:
             img_in = read_image_bgr(path)
@@ -196,13 +199,12 @@ def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
             continue
         h, w_px = img_in.shape[:2]
         info['w_in'], info['h_in'] = int(w_px), int(h)
-        info['was_gray'] = qa.chroma_variance(
-            cv2.cvtColor(img_in, cv2.COLOR_BGR2RGB)) <= 10.0
+        chroma_in = qa.chroma_variance(cv2.cvtColor(img_in, cv2.COLOR_BGR2RGB))
+        info['chroma_in'] = chroma_in
+        info['was_gray'] = chroma_in <= 10.0
         info['colorize_needed'] = bool(colorize and info['was_gray'])
         info['sharpness_in'] = qa.sharpness(img_in)
-        info['chroma_in'] = qa.chroma_variance(
-            cv2.cvtColor(img_in, cv2.COLOR_BGR2RGB))
-        info['_img'] = img_in
+        del img_in
         infos.append(info)
     report('reading', len(paths), len(paths))
     big = [n for n in infos if n['status'] == 'pending'
@@ -213,55 +215,71 @@ def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
             f'{len(big)} photo(s) above 24 megapixels ({names}) will take '
             'noticeably longer, especially with background upscaling.')
 
-    # stage 1: colorization (DeOldify artistic)
-    to_color = [n for n in infos if n['status'] == 'pending' and n['colorize_needed']]
-    if to_color:
-        colorizer = models.get_colorizer()
-        try:
-            for i, info in enumerate(to_color):
-                if stopped():
-                    break
-                report('colorizing', i, len(to_color), info['name'])
-                rgb = cv2.cvtColor(info['_img'], cv2.COLOR_BGR2RGB)
-                colored = colorizer.colorize(rgb, render_factor=render_factor)
-                info['_img'] = cv2.cvtColor(colored, cv2.COLOR_RGB2BGR)
-        finally:
-            models.unload('colorizer')
-    _sweep_stopped(infos, paused, cancelled)
-    report('colorizing', len(to_color), len(to_color))
+    with tempfile.TemporaryDirectory(prefix='shoebox_stage_') as tmpdir:
+        tmp_root = Path(tmpdir)
 
-    # stage 2: face restoration (+ optional RealESRGAN background inside the
-    # paste-back, as CodeFormer's own script does), QA face count via the
-    # helper's own detector, metrics, write through the sink
-    to_face = [n for n in infos if n['status'] == 'pending']
-    if to_face:
-        helper, net = models.get_codeformer()
-        bg = models.get_bg_upsampler() if upscale_bg else None
-        device = models.get_device()
-        try:
-            for i, info in enumerate(to_face):
-                if paused():
-                    info['status'] = 'paused'
-                    continue
-                if cancelled():
-                    info['status'] = 'cancelled'
-                    continue
-                report('restoring faces', i, len(to_face), info['name'])
-                try:
-                    _restore_one(info, helper, net, bg, device, w, upscale_bg)
-                    _finish_one(info, preset, w, render_factor, colorize, upscale_bg)
-                    data = encode_image(info.pop('_final'), info['ext'], info.get('exif'))
-                    sink(info['name'], info['stem'], info['ext'],
-                         info['src_hash'], info['meta'], data)
-                    info['status'] = 'done'
-                except Exception as err:
-                    log.exception('processing failed for %s', info['name'])
-                    info['status'] = 'skipped'
-                    info['reason'] = f'processing failed: {err}'
-                finally:
-                    info.pop('_img', None)
-        finally:
-            models.unload('face', 'bg')
+        # stage 1: colorization (DeOldify artistic)
+        to_color = [n for n in infos if n['status'] == 'pending' and n['colorize_needed']]
+        if to_color:
+            colorizer = models.get_colorizer()
+            try:
+                for i, info in enumerate(to_color):
+                    if stopped():
+                        break
+                    report('colorizing', i, len(to_color), info['name'])
+                    img_bgr = read_image_bgr(info['_path'])
+                    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+                    colored = colorizer.colorize(rgb, render_factor=render_factor)
+                    stage1_bgr = cv2.cvtColor(colored, cv2.COLOR_RGB2BGR)
+                    stage1_path = tmp_root / f'{i}.png'
+                    ok, buf = cv2.imencode('.png', stage1_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                    if not ok:
+                        raise ValueError('failed to buffer colorized intermediate')
+                    stage1_path.write_bytes(buf.tobytes())
+                    info['_stage1'] = stage1_path
+                    del img_bgr, rgb, colored, stage1_bgr, buf
+            finally:
+                models.unload('colorizer')
+        _sweep_stopped(infos, paused, cancelled)
+        report('colorizing', len(to_color), len(to_color))
+
+        # stage 2: face restoration (+ optional RealESRGAN background inside the
+        # paste-back, as CodeFormer's own script does), QA face count via the
+        # helper's own detector, metrics, write through the sink
+        to_face = [n for n in infos if n['status'] == 'pending']
+        if to_face:
+            helper, net = models.get_codeformer()
+            bg = models.get_bg_upsampler() if upscale_bg else None
+            device = models.get_device()
+            try:
+                for i, info in enumerate(to_face):
+                    if paused():
+                        info['status'] = 'paused'
+                        continue
+                    if cancelled():
+                        info['status'] = 'cancelled'
+                        continue
+                    report('restoring faces', i, len(to_face), info['name'])
+                    try:
+                        info['_img'] = read_image_bgr(info.get('_stage1') or info['_path'])
+                        _restore_one(info, helper, net, bg, device, w, upscale_bg)
+                        _finish_one(info, preset, w, render_factor, colorize, upscale_bg)
+                        data = encode_image(info.pop('_final'), info['ext'], info.get('exif'))
+                        sink(info['name'], info['stem'], info['ext'],
+                             info['src_hash'], info['meta'], data)
+                        info['status'] = 'done'
+                    except Exception as err:
+                        log.exception('processing failed for %s', info['name'])
+                        info['status'] = 'skipped'
+                        info['reason'] = f'processing failed: {err}'
+                    finally:
+                        info.pop('_img', None)
+                        info.pop('_det', None)
+                        stage1 = info.pop('_stage1', None)
+                        if stage1 is not None:
+                            stage1.unlink(missing_ok=True)
+            finally:
+                models.unload('face', 'bg')
     report('restoring faces', len(to_face), len(to_face))
     _sweep_stopped(infos, paused, cancelled)
     return _public(infos)
@@ -325,8 +343,16 @@ def _restore_one(info, helper, net, bg, device, w, upscale_bg):
             torch.cuda.empty_cache()
 
     if not helper.cropped_faces:
-        # nothing detectable/fixable: carry the current image through
-        info['_final'] = info['_img']
+        # no detectable faces: still apply background upscaling when requested
+        if bg is not None:
+            try:
+                info['_final'] = bg.enhance(info['_img'], outscale=2)[0]
+            except Exception as err:
+                log.warning('background upscale failed for %s: %s', info['name'], err)
+                info['errors'].append(f'background upscale failed: {err}')
+                info['_final'] = info['_img']
+        else:
+            info['_final'] = info['_img']
         return
 
     try:
