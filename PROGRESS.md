@@ -1,13 +1,26 @@
 # PROGRESS — shoebox
 
-Status: **v1.0.4 complete and verified end-to-end.** (2026-10-04)
+Status: **v1.0.6 ready for release.** (2026-12-04)
 
 ## Published
 
 - Repo: https://github.com/Booyaka101/shoebox (public, master default branch)
 - Release: https://github.com/Booyaka101/shoebox/releases/tag/v1.0.5 with
   `shoebox-1.0.5.zip` attached (verified: asset listed, not a draft)
-- Tag v1.0.5 pushed; repo description + topics set
+
+## 1.0.6 reliability and UI polish
+
+- True O(1) memory in `run_pipeline` via temp-file Stage 1 buffering
+- RealESRGAN 2x upscaling now runs on face-free photos (landscapes)
+- `/rerun` recomputes summary, unloads VRAM, and `/pairs` cache-busts `&v=`
+- `_save_job` strips `pause`, resume preserves full `total` count
+- `/reveal` validates `job_id` and uses `is_relative_to`; `/export` copies
+  `contact-sheet.pdf` when present; Immich MIME fallback fixed
+- Web UI: HTML escaping in gallery cards (XSS fix), filter tab counts, sorted
+  live gallery, filter-aware lightbox with position indicator, Immich URL
+  remembered in `localStorage`
+- Added Python CI workflow; fixed `pyproject.toml` URLs and `README.md`
+- Tests: 42/42.
 
 ## 1.0.5 UI/UX round (this round)
 

@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.6 - 2026-12-04
+
+Reliability, memory, and UI polish release.
+
+- **Flat memory during batch runs**: Stage 0 now drops decoded images after
+  measuring them and buffers colorized intermediates to a temp directory,
+  keeping RAM flat regardless of folder size.
+- **2x upscaling without faces**: Landscapes and scans with zero detected
+  faces now run through RealESRGAN 2x when background upscaling is enabled.
+- **Rerun fixes**: Re-running a flagged photo now updates the job summary
+  counts, unloads GPU models afterward, and appends a cache-buster to gallery
+  URLs so the new result appears immediately.
+- **Resume and job persistence**: `job.json` no longer persists transient
+  pause state, and resuming a paused or interrupted job preserves the full
+  total photo count.
+- **Export and reveal**: `/export` now includes `contact-sheet.pdf` when
+  present. `/reveal` validates `job_id` through `_get_job`, uses
+  `Path.is_relative_to`, and supports macOS/Linux file managers.
+- **Immich MIME type**: Unknown file extensions keep `application/octet-stream`
+  instead of an invalid `image/application/octet-stream`.
+- **Web UI**: Escape filenames, flags, URLs, and metadata in gallery cards
+  (XSS fix); show live counts on All / Clean / Flagged tabs; keep live gallery
+  cards alphabetically sorted; sync lightbox navigation with the active filter
+  and show `N / M` position; remember the Immich server URL in `localStorage`.
+- **CI and metadata**: Added Python CI workflow (`.github/workflows/ci.yml`),
+  fixed repository URLs in `pyproject.toml`, and cleaned up `README.md`.
+- Tests: 42/42.
+
 ## 1.0.5 — 2026-10-04
 
 UI/UX round.
