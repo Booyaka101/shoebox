@@ -1,12 +1,23 @@
 # PROGRESS — shoebox
 
-Status: **v1.0.6 ready for release.** (2026-12-04)
+Status: **v1.0.7 ready for release.** (2026-12-04)
 
 ## Published
 
 - Repo: https://github.com/Booyaka101/shoebox (public, master default branch)
-- Release: https://github.com/Booyaka101/shoebox/releases/tag/v1.0.5 with
-  `shoebox-1.0.5.zip` attached (verified: asset listed, not a draft)
+- Release: https://github.com/Booyaka101/shoebox/releases/tag/v1.0.6 with
+  `shoebox-1.0.6.zip` attached (verified: asset listed, not a draft)
+
+## 1.0.7 hardening and live UI polish
+
+- Missing-originals fallback in `/pairs`, gallery cards, and lightbox (no more
+  black left half when a source folder was moved or unplugged)
+- Stage 1 colorization errors skip per photo instead of aborting the batch
+- Atomic `job.json` writes via `os.replace`, `JOBS_LOCK` around `create_job`,
+  shared `_recompute_summary`
+- Stable live gallery cards without flicker, clean history-switch controls,
+  and direct pointer-drag on the lightbox image stage
+- Tests: 45/45 + live browser verification (0 console errors).
 
 ## 1.0.6 reliability and UI polish
 

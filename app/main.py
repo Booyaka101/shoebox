@@ -20,6 +20,7 @@ Endpoints (all JSON unless noted):
 
 import json
 import logging
+import os
 import queue
 import shutil
 import threading
@@ -97,6 +98,17 @@ def _job_dir(job_id: str) -> Path:
     return RESULTS_DIR / job_id
 
 
+def _recompute_summary(job: dict) -> dict:
+    flagged = sum(1 for r in job.get('results', []) if r.get('flags'))
+    job['summary'] = {
+        'restored': len(job.get('results', [])),
+        'flagged': flagged,
+        'skipped': len(job.get('skipped', [])),
+        'cancelled': len(job.get('cancelled', [])),
+    }
+    return job['summary']
+
+
 def _save_job(job, job_dir=None):
     """job_dir may be pinned by the caller: the job thread outlives the HTTP
     request that created it, so it must not re-resolve a directory global
@@ -106,8 +118,10 @@ def _save_job(job, job_dir=None):
     job_dir = Path(job_dir)
     job_dir.mkdir(parents=True, exist_ok=True)
     snapshot = {k: v for k, v in job.items() if k not in ('cancel', 'pause')}
-    (job_dir / 'job.json').write_text(
-        json.dumps(snapshot, indent=1, default=str), encoding='utf-8')
+    target = job_dir / 'job.json'
+    tmp = job_dir / f'job.json.{threading.get_ident()}.tmp'
+    tmp.write_text(json.dumps(snapshot, indent=1, default=str), encoding='utf-8')
+    os.replace(tmp, target)
 
 
 def _load_last_job():
@@ -192,10 +206,7 @@ def _make_sink(job, job_dir):
         job['results'].append({'name': name, 'output': out_path.name,
                                'flags': meta.get('flags', [])})
         job['done'] += 1
-        flagged = sum(1 for r in job['results'] if r['flags'])
-        job['summary'] = {'restored': len(job['results']), 'flagged': flagged,
-                          'skipped': len(job['skipped']),
-                          'cancelled': len(job['cancelled'])}
+        _recompute_summary(job)
         # every photo: job.json is tiny and this is what makes a crash keep
         # the completed set (and resume skip it)
         _save_job(job, job_dir)
@@ -247,10 +258,7 @@ def _run_job_thread(job, job_dir):
                 job['cancelled'].append(info['name'])
             elif info['status'] == 'paused':
                 job['remaining'].append(info['name'])
-        flagged = sum(1 for r in job['results'] if r['flags'])
-        job['summary'] = {'restored': len(job['results']), 'flagged': flagged,
-                          'skipped': len(job['skipped']),
-                          'cancelled': len(job['cancelled'])}
+        _recompute_summary(job)
         if models.device_warning():
             job['warnings'].insert(0, models.device_warning())
     except Exception as err:
@@ -281,35 +289,37 @@ def create_job(req: JobRequest):
         raise HTTPException(400, f'not a folder: {folder}')
     if req.preset not in pipeline.PRESETS:
         raise HTTPException(400, f'preset must be one of {pipeline.PRESET_ORDER}')
-    running = [j for j in JOBS.values() if j['status'] in ('queued', 'running')]
-    if len(running) >= 8:
-        raise HTTPException(409, 'too many queued jobs (8) — resume or delete some first')
-    job = {
-        'id': time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6],
-        'folder': str(folder),
-        'folder_name': folder.name,
-        'preset': req.preset,
-        'colorize': req.colorize,
-        'upscale_bg': req.upscale_bg,
-        'status': 'queued',
-        'stage': 'queued', 'stage_done': 0, 'stage_total': 0,
-        'done': 0, 'total': 0,
-        'started': time.time(), 'finished': None,
-        'device': models.device_name(),
-        'device_warning': models.device_warning(),
-        'warnings': [], 'skipped': [], 'cancelled': [], 'results': [],
-        'remaining': [],
-        'cancel': {'flag': False},
-        'pause': {'flag': False},
-        'version': __version__,
-    }
-    JOBS[job['id']] = job
-    _active_job_id = job['id']
+    with JOBS_LOCK:
+        running = [j for j in JOBS.values() if j['status'] in ('queued', 'running')]
+        if len(running) >= 8:
+            raise HTTPException(409, 'too many queued jobs (8) — resume or delete some first')
+        job = {
+            'id': time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6],
+            'folder': str(folder),
+            'folder_name': folder.name,
+            'preset': req.preset,
+            'colorize': req.colorize,
+            'upscale_bg': req.upscale_bg,
+            'status': 'queued',
+            'stage': 'queued', 'stage_done': 0, 'stage_total': 0,
+            'done': 0, 'total': 0,
+            'started': time.time(), 'finished': None,
+            'device': models.device_name(),
+            'device_warning': models.device_warning(),
+            'warnings': [], 'skipped': [], 'cancelled': [], 'results': [],
+            'remaining': [],
+            'cancel': {'flag': False},
+            'pause': {'flag': False},
+            'version': __version__,
+        }
+        JOBS[job['id']] = job
+        _active_job_id = job['id']
+        queued_behind = len(running)
     job_dir = _job_dir(job['id'])
     _save_job(job, job_dir)
     _job_queue.put((job, job_dir))
     return {'job_id': job['id'], 'status': job['status'],
-            'queued_behind': len(running)}
+            'queued_behind': queued_behind}
 
 
 @app.get('/status')
@@ -381,10 +391,7 @@ def rerun(req: RerunRequest):
         if entry:
             job['results'].remove(entry)
         job['results'].append(new_entry)
-        flagged = sum(1 for r in job['results'] if r['flags'])
-        job['summary'] = {'restored': len(job['results']), 'flagged': flagged,
-                          'skipped': len(job.get('skipped', [])),
-                          'cancelled': len(job.get('cancelled', []))}
+        _recompute_summary(job)
         job['rerun'] = {'name': req.name, 'from': current_preset, 'to': new_preset,
                         'at': time.time()}
         _save_job(job, job_dir)
@@ -479,6 +486,7 @@ def pairs(job_id: str = None):
     restored_dir = job_dir / 'restored'
     folder = Path(job['folder'])
     out = []
+    missing_before = 0
     for entry in job.get('results', []):
         sidecar_path = restored_dir / (Path(entry['output']).stem + '.json')
         meta = {}
@@ -487,18 +495,24 @@ def pairs(job_id: str = None):
                 meta = json.loads(sidecar_path.read_text(encoding='utf-8'))
             except ValueError:
                 meta = {'errors': ['sidecar unreadable']}
+        src_name = Path(entry['name']).name
+        has_before = (folder / src_name).is_file()
+        if not has_before:
+            missing_before += 1
         out_file = restored_dir / Path(entry['output']).name
         ver = f'&v={out_file.stat().st_mtime_ns}' if out_file.is_file() else ''
         out.append({
             'name': entry['name'],
             # quote() not quote_plus: spaces stay readable, & and # are escaped
-            'before': f'/img/before?job_id={job["id"]}&name={quote(Path(entry["name"]).name)}',
+            'before': (f'/img/before?job_id={job["id"]}&name={quote(src_name)}'
+                       if has_before else None),
             'after': f'/img/after?job_id={job["id"]}&name={quote(Path(entry["output"]).name)}{ver}',
             'flags': entry['flags'],
             'meta': meta,
         })
     out.sort(key=lambda p: p['name'].lower())
-    return {'job_id': job['id'], 'folder': str(folder), 'pairs': out, 'summary': job.get('summary')}
+    return {'job_id': job['id'], 'folder': str(folder), 'pairs': out,
+            'summary': job.get('summary'), 'missing_before': missing_before}
 
 
 @app.get('/img/before')

@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.7 - 2026-12-04
+
+Hardening and live UI polish.
+
+- **Missing-originals fallback**: When viewing an older job whose source
+  folder was moved or unplugged, `/pairs` reports `before: null` and the
+  gallery and lightbox render the full restored photo cleanly with a notice
+  instead of a black broken-image split.
+- **Stage 1 error isolation**: A colorization error on one photo now skips
+  just that photo instead of aborting the rest of the batch.
+- **Atomic job writes and locking**: `job.json` writes go through a temp file
+  and `os.replace`, `create_job` guards `JOBS` under `JOBS_LOCK`, and summary
+  recomputation is shared via `_recompute_summary`.
+- **Live gallery and lightbox polish**: Unchanged gallery cards are no longer
+  recreated during live polls, switching history away from a paused or
+  interrupted job clears stale Run/Resume controls, and the lightbox supports
+  dragging directly on the image stage.
+- Tests: 45/45.
+
 ## 1.0.6 - 2026-12-04
 
 Reliability, memory, and UI polish release.

@@ -227,17 +227,23 @@ def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
                     if stopped():
                         break
                     report('colorizing', i, len(to_color), info['name'])
-                    img_bgr = read_image_bgr(info['_path'])
-                    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-                    colored = colorizer.colorize(rgb, render_factor=render_factor)
-                    stage1_bgr = cv2.cvtColor(colored, cv2.COLOR_RGB2BGR)
-                    stage1_path = tmp_root / f'{i}.png'
-                    ok, buf = cv2.imencode('.png', stage1_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-                    if not ok:
-                        raise ValueError('failed to buffer colorized intermediate')
-                    stage1_path.write_bytes(buf.tobytes())
-                    info['_stage1'] = stage1_path
-                    del img_bgr, rgb, colored, stage1_bgr, buf
+                    try:
+                        img_bgr = read_image_bgr(info['_path'])
+                        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+                        colored = colorizer.colorize(rgb, render_factor=render_factor)
+                        stage1_bgr = cv2.cvtColor(colored, cv2.COLOR_RGB2BGR)
+                        stage1_path = tmp_root / f'{i}.png'
+                        ok, buf = cv2.imencode('.png', stage1_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                        if not ok:
+                            raise ValueError('failed to buffer colorized intermediate')
+                        stage1_path.write_bytes(buf.tobytes())
+                        info['_stage1'] = stage1_path
+                    except Exception as err:
+                        log.exception('colorization failed for %s', info['name'])
+                        info['status'] = 'skipped'
+                        info['reason'] = f'colorization failed: {err}'
+                    finally:
+                        img_bgr = rgb = colored = stage1_bgr = buf = None
             finally:
                 models.unload('colorizer')
         _sweep_stopped(infos, paused, cancelled)
