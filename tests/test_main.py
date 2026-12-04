@@ -467,3 +467,26 @@ def test_saved_job_omits_pause_and_resume_preserves_total(client, tmp_path):
     done_job = _wait_status(client, job_id, ('done',), timeout=30)
     assert done_job['total'] == 4
     assert done_job['summary']['restored'] == 4
+
+
+def test_save_job_is_atomic_and_leaves_no_tmp_files(client, tmp_path):
+    job_dir = Path(app_main.RESULTS_DIR) / 'atomic-check'
+    job = {'id': 'atomic-check', 'status': 'done', 'results': [],
+           'cancel': {'flag': False}, 'pause': {'flag': False}}
+    app_main._save_job(job, job_dir)
+    assert (job_dir / 'job.json').is_file()
+    assert not list(job_dir.glob('*.tmp'))
+
+
+def test_pairs_handles_missing_source_folder(client, tmp_path):
+    folder = _fake_folder(tmp_path)
+    job_id = client.post('/jobs', json={'folder': str(folder), 'preset': 'low'}).json()['job_id']
+    _wait_status(client, job_id, ('done',), timeout=30)
+    # Simulate unplugged drive or deleted temp folder
+    (folder / 'a.jpg').unlink()
+    r = client.get('/pairs', params={'job_id': job_id})
+    assert r.status_code == 200
+    body = r.json()
+    assert body['missing_before'] == 1
+    assert body['pairs'][0]['before'] is None
+    assert body['pairs'][0]['after'].startswith('/img/after?')

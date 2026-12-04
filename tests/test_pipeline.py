@@ -264,29 +264,30 @@ def test_preset_ladder():
     assert pipeline.next_preset('max') == 'max'
 
 
+class _EmptyHelper:
+    face_detector = None
+    cropped_faces = []
+
+    def clean_all(self):
+        pass
+
+    def set_upscale_factor(self, _factor):
+        pass
+
+    def read_image(self, _img):
+        pass
+
+    def get_face_landmarks_5(self, **_kwargs):
+        return 0
+
+    def align_warp_face(self):
+        pass
+
+
 def test_bg_upscale_without_faces_unit():
     """Landscapes or scans with zero detected faces must still be upscaled 2x
     when background upscaling is enabled."""
     import numpy as np
-
-    class EmptyHelper:
-        face_detector = None
-        cropped_faces = []
-
-        def clean_all(self):
-            pass
-
-        def set_upscale_factor(self, _factor):
-            pass
-
-        def read_image(self, _img):
-            pass
-
-        def get_face_landmarks_5(self, **_kwargs):
-            return 0
-
-        def align_warp_face(self):
-            pass
 
     class FakeUpsampler:
         def enhance(self, img, outscale=2):
@@ -294,6 +295,44 @@ def test_bg_upscale_without_faces_unit():
             return np.zeros((h * outscale, w * outscale, 3), dtype=img.dtype), None
 
     info = {'name': 'landscape.jpg', '_img': np.zeros((16, 24, 3), dtype=np.uint8)}
-    pipeline._restore_one(info, EmptyHelper(), None, FakeUpsampler(), 'cpu', 0.5, True)
+    pipeline._restore_one(info, _EmptyHelper(), None, FakeUpsampler(), 'cpu', 0.5, True)
     assert info['_final'].shape == (32, 48, 3)
     assert info['errors'] == []
+
+
+def test_colorization_error_skips_one_photo_unit(tmp_path, monkeypatch):
+    """A colorizer exception on one photo must skip that photo and continue
+    restoring the remaining photos in the batch."""
+    import numpy as np
+    from app import models
+
+    for name in ('bad.jpg', 'good.jpg'):
+        gray = np.full((32, 32, 3), 120, dtype=np.uint8)
+        cv2.imwrite(str(tmp_path / name), gray)
+
+    class FlakyColorizer:
+        calls = 0
+
+        def colorize(self, rgb, render_factor=32):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError('simulated colorize failure')
+            out = rgb.copy()
+            out[:, :, 0] = 200
+            return out
+
+    monkeypatch.setattr(models, 'get_colorizer', lambda: FlakyColorizer())
+    monkeypatch.setattr(models, 'get_codeformer', lambda: (_EmptyHelper(), None))
+    monkeypatch.setattr(models, 'get_device', lambda: 'cpu')
+    monkeypatch.setattr(models, 'unload', lambda *a: None)
+    monkeypatch.setattr(pipeline, '_count_faces', lambda _img, _det: 0)
+
+    written = []
+    infos = pipeline.run_pipeline(
+        sorted(tmp_path.glob('*.jpg')), 'low', colorize=True, upscale_bg=False,
+        sink=lambda name, *args: written.append(name))
+    by_name = {i['name']: i for i in infos}
+    assert by_name['bad.jpg']['status'] == 'skipped'
+    assert 'colorization failed' in by_name['bad.jpg']['reason']
+    assert by_name['good.jpg']['status'] == 'done'
+    assert written == ['good.jpg']

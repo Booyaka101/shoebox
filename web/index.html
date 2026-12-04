@@ -82,7 +82,7 @@
   #lightbox { position:fixed; inset:0; background:rgba(8,9,11,.94); z-index:50;
               display:none; flex-direction:column; }
   #lightbox.open { display:flex; }
-  #lb_stage { flex:1; position:relative; overflow:hidden; }
+  #lb_stage { flex:1; position:relative; overflow:hidden; cursor:ew-resize; user-select:none; }
   #lb_stage img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
   #lb_stage img.after { clip-path:inset(0 0 0 var(--split,50%)); }
   #lb_divider { position:absolute; top:0; bottom:0; left:var(--split,50%); width:2px;
@@ -398,7 +398,7 @@ async function poll() {
 async function refreshFromPairs() {
   let p;
   try { p = await api('/pairs?job_id=' + jobId); } catch (e) { return; }
-  renderGallery(p.pairs, p.summary);
+  renderGallery(p.pairs, p.summary, p);
 }
 
 function metaLine(meta) {
@@ -409,32 +409,44 @@ function metaLine(meta) {
   return `w=${v(meta.w_final ?? meta.w)} · faces ${v(meta.face_count_in)}→${v(meta.face_count_out)} · sharp ${v(meta.sharpness_in)}→${v(meta.sharpness_out)}${outDims}`;
 }
 
-function renderGallery(pairs, summary) {
+function renderGallery(pairs, summary, meta) {
   displayPairs = pairs;
   const gal = $('gallery');
   const seen = new Set();
-  for (const pair of pairs) {
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
     seen.add(pair.name);
-    const el = card(pair, false);
+    const sig = (pair.before || '') + '|' + pair.after + '|' + (pair.flags || []).join(',');
     const old = renderedCards.get(pair.name);
-    if (old) gal.replaceChild(el, old);
-    else gal.appendChild(el);
-    renderedCards.set(pair.name, el);
+    let el = old;
+    if (!old || old.dataset.sig !== sig) {
+      el = card(pair, false);
+      el.dataset.sig = sig;
+      if (old) gal.replaceChild(el, old);
+      renderedCards.set(pair.name, el);
+    }
+    const target = gal.children[i] || null;
+    if (el !== target) gal.insertBefore(el, target);
   }
   // drop cards for photos that vanished (e.g. deleted job)
   for (const [name, el] of [...renderedCards]) {
     if (!seen.has(name)) { el.remove(); renderedCards.delete(name); }
-  }
-  // keep DOM order aligned with sorted pairs during live updates
-  for (const pair of pairs) {
-    const el = renderedCards.get(pair.name);
-    if (el) gal.appendChild(el);
   }
   const flaggedCount = pairs.filter(p => p.flags && p.flags.length).length;
   const cleanCount = pairs.length - flaggedCount;
   $('tab_all').textContent = `All (${pairs.length})`;
   $('tab_clean').textContent = `Clean (${cleanCount})`;
   $('tab_flagged').textContent = `Flagged (${flaggedCount})`;
+  let missEl = $('review').querySelector('.missing-note');
+  if (meta && meta.missing_before > 0) {
+    if (!missEl) {
+      missEl = document.createElement('div');
+      missEl.className = 'msg missing-note';
+      missEl.style.marginBottom = '10px';
+      $('review').insertBefore(missEl, gal);
+    }
+    missEl.textContent = `Original source files not found in ${meta.folder} — showing restored photos only.`;
+  } else if (missEl) missEl.remove();
   applyFilter();
   show($('review'), pairs.length > 0);
 }
@@ -479,7 +491,7 @@ async function renderDone(job) {
   }
   let p;
   try { p = await api('/pairs?job_id=' + job.id); } catch (e) { return; }
-  renderGallery(p.pairs, p.summary);
+  renderGallery(p.pairs, p.summary, p);
   renderQueueAndNotes(job);
 }
 
@@ -491,13 +503,14 @@ function card(pair, queued) {
   const chips = flagged
     ? pair.flags.map(f => `<span class="chip">${escHtml(f)}</span>`).join('')
     : '<span class="chip clean">clean</span>';
+  const hasBefore = Boolean(pair.before);
   div.innerHTML = `
     <div class="imgwrap">
-      <img class="before" loading="lazy" src="${escHtml(pair.before)}" alt="original">
+      ${hasBefore ? `<img class="before" loading="lazy" src="${escHtml(pair.before)}" alt="original">` : ''}
       <img class="after" loading="lazy" src="${escHtml(pair.after)}" alt="restored">
-      <span class="tag before">original</span><span class="tag after">restored</span>
-      <div class="divider"></div>
-      <input type="range" min="0" max="100" value="50" aria-label="compare slider">
+      ${hasBefore ? '<span class="tag before">original</span>' : ''}
+      <span class="tag after">restored</span>
+      ${hasBefore ? '<div class="divider"></div><input type="range" min="0" max="100" value="50" aria-label="compare slider">' : ''}
     </div>
     <div class="body">
       <div class="name">${escHtml(pair.name)}</div>
@@ -508,8 +521,12 @@ function card(pair, queued) {
     </div>`;
   const wrap = div.querySelector('.imgwrap');
   const slider = div.querySelector('input[type=range]');
-  const apply = () => { wrap.style.setProperty('--split', slider.value + '%'); };
-  slider.oninput = apply; apply();
+  if (slider) {
+    const apply = () => { wrap.style.setProperty('--split', slider.value + '%'); };
+    slider.oninput = apply; apply();
+  } else {
+    wrap.style.setProperty('--split', '0%');
+  }
   // the range input covers the image, so the lightbox opens on double-click
   // or the View button — a single click must stay a compare drag
   wrap.addEventListener('dblclick', () => openLightbox(pair.name));
@@ -566,12 +583,18 @@ function openLightbox(name) {
 function showLb() {
   const pair = lbPair();
   if (!pair) { closeLightbox(); return; }
-  $('lb_before').src = pair.before;
+  const hasBefore = Boolean(pair.before);
+  show($('lb_before'), hasBefore);
+  show($('lb_divider'), hasBefore);
+  show($('lb_toggle'), hasBefore);
+  show($('lb_range'), hasBefore);
+  if (hasBefore) $('lb_before').src = pair.before;
+  else $('lb_before').removeAttribute('src');
   $('lb_after').src = pair.after;
   const pos = `${lbIndex + 1} / ${lbList.length}`;
   $('lb_name').textContent = `${pos} · ${pair.name}` + (pair.flags && pair.flags.length
     ? ' — ' + pair.flags.join(' · ') : '');
-  setSplit(50);
+  setSplit(hasBefore ? 50 : 0);
 }
 function setSplit(pct) {
   $('lb_range').value = pct;
@@ -591,6 +614,26 @@ $('lb_prev').onclick = () => lbStep(-1);
 $('lb_next').onclick = () => lbStep(1);
 $('lb_toggle').onclick = () => setSplit($('lb_range').value === '0' ? 100 : 0);
 $('lb_range').oninput = () => setSplit($('lb_range').value);
+{
+  const stage = $('lb_stage');
+  let dragging = false;
+  const moveTo = (e) => {
+    const pair = lbPair();
+    if (!pair || !pair.before) return;
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width) return;
+    const pct = Math.max(0, Math.min(100, Math.round(100 * (e.clientX - rect.left) / rect.width)));
+    setSplit(pct);
+  };
+  stage.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    stage.setPointerCapture(e.pointerId);
+    moveTo(e);
+  });
+  stage.addEventListener('pointermove', (e) => { if (dragging) moveTo(e); });
+  stage.addEventListener('pointerup', () => { dragging = false; });
+  stage.addEventListener('pointercancel', () => { dragging = false; });
+}
 document.addEventListener('keydown', (e) => {
   if (!$('lightbox').classList.contains('open')) return;
   if (e.key === 'Escape') closeLightbox();
@@ -645,16 +688,26 @@ $('history').onchange = async () => {
   running = false;
   clearInterval(pollTimer);
   renderedCards.clear();
-  const meta = (window.__historyJobs || {})[jobId];
-  if (meta && ['paused', 'interrupted'].includes(meta.status)) {
-    show($('run'), true);
-    $('stagename').textContent = meta.status === 'paused' ? 'paused' : 'interrupted — can resume';
-    show($('resume'), true); show($('pause'), false);
-    $('cancel').disabled = true;
-  }
   try {
     const s = await api('/status?job_id=' + jobId);
-    if (s.job) { renderDone(s.job); showWarnings(s.job); }
+    if (s.job) {
+      const active = ['queued', 'running'].includes(s.job.status);
+      const resumable = ['paused', 'interrupted'].includes(s.job.status);
+      show($('run'), active || resumable || (s.job.total || 0) > 0);
+      $('stagename').textContent = s.job.status === 'paused' ? 'paused'
+        : s.job.status === 'interrupted' ? 'interrupted — can resume'
+        : (s.job.stage || s.job.status);
+      show($('pause'), active);
+      show($('resume'), resumable);
+      $('cancel').disabled = !active;
+      if (active) {
+        running = true;
+        startPolling();
+      } else {
+        renderDone(s.job);
+        showWarnings(s.job);
+      }
+    }
   } catch (e) { /* keep whatever rendered */ }
 };
 
