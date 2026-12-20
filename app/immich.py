@@ -16,11 +16,13 @@ with HTTP 200.
 
 import json
 import logging
-import mimetypes
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import requests
+
+from . import archival
 
 log = logging.getLogger(__name__)
 
@@ -99,9 +101,19 @@ class ImmichClient:
                 return names
             body['page'] += 1
 
-    def upload(self, file_path: Path, device_id: str = 'shoebox') -> str:
+    def upload(
+        self,
+        file_path: Path,
+        device_id: str = 'shoebox',
+        sidecar_path: Path | None = None,
+    ) -> str:
         stat = file_path.stat()
-        mime = mimetypes.guess_type(file_path.name)[0] or 'application/octet-stream'
+        mime = archival.mime_type_for_path(file_path)
+        xmp_path = (
+            Path(sidecar_path)
+            if sidecar_path is not None
+            else archival.find_xmp_sidecar(file_path)
+        )
         data = {
             'deviceAssetId': f'{file_path.name}-{int(stat.st_mtime)}-{stat.st_size}',
             'deviceId': device_id,
@@ -114,8 +126,12 @@ class ImmichClient:
         for attempt in range(1, UPLOAD_RETRIES + 1):
             # reopen per attempt: a file object left at EOF would upload
             # empty bodies on the retries
-            with open(file_path, 'rb') as fh:
+            with ExitStack() as stack:
+                fh = stack.enter_context(open(file_path, 'rb'))
                 files = [('assetData', (file_path.name, fh, mime))]
+                if xmp_path is not None and xmp_path.is_file():
+                    xmp_fh = stack.enter_context(open(xmp_path, 'rb'))
+                    files.append(('sidecarData', (xmp_path.name, xmp_fh, 'application/xml')))
                 try:
                     resp = self.session.post(self._url('/api/assets'), data=data,
                                              files=files, timeout=UPLOAD_TIMEOUT)

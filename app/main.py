@@ -18,6 +18,7 @@ Endpoints (all JSON unless noted):
   GET  /                                                 the UI
 """
 
+import inspect
 import json
 import logging
 import os
@@ -27,15 +28,14 @@ import threading
 import time
 import uuid
 import webbrowser
-from pathlib import Path
-
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from . import __version__, immich, models, pipeline, sheet
+from . import __version__, archival, immich, models, pipeline, qa, sheet
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 log = logging.getLogger('shoebox')
@@ -192,15 +192,53 @@ def _latest_job() -> dict:
 
 # ---------------------------------------------------------------- job runner
 
+def _pipeline_extra_kwargs(job: dict, sidecar_sink=None) -> dict:
+    """Build optional archival and ArcFace kwargs only when non-default or supported."""
+    extra: dict = {}
+    out_fmt = job.get('output_format', 'auto')
+    bit_depth = job.get('bit_depth', 8)
+    auto_tune_w = bool(job.get('auto_tune_w', False))
+    preserve_xmp = job.get('preserve_xmp', True)
+    fallback_codec = bool(job.get('fallback_on_missing_codec', False))
+
+    if out_fmt != 'auto':
+        extra['output_format'] = out_fmt
+    if bit_depth != 8:
+        extra['bit_depth'] = bit_depth
+    if not preserve_xmp:
+        extra['preserve_xmp'] = False
+    if fallback_codec:
+        extra['fallback_on_missing_codec'] = True
+    if auto_tune_w:
+        extra['auto_tune_w'] = True
+        extra['identity_threshold'] = job.get(
+            'identity_threshold', qa.DEFAULT_IDENTITY_THRESHOLD
+        )
+        if job.get('w_min') is not None:
+            extra['w_min'] = job['w_min']
+        extra['w_max'] = job.get('w_max', qa.DEFAULT_W_MAX)
+        extra['tune_max_steps'] = job.get('tune_max_steps', qa.DEFAULT_TUNE_STEPS)
+
+    if sidecar_sink is not None:
+        try:
+            params = inspect.signature(pipeline.run_pipeline).parameters
+            if 'sidecar_sink' in params:
+                extra['sidecar_sink'] = sidecar_sink
+        except (TypeError, ValueError):
+            pass
+    return extra
+
+
 def _make_sink(job, job_dir):
-    """Returns the pipeline sink: writes each finished photo to disk the
-    moment it is done, so a crash mid-job keeps the work."""
+    """Returns `(sink, sidecar_sink)` writing each finished photo immediately."""
     restored_dir = Path(job_dir) / 'restored'
     restored_dir.mkdir(parents=True, exist_ok=True)
+    written_paths: dict[tuple[str, str], Path] = {}
 
     def sink(name, stem, ext, src_hash, meta, data, exif=None):
         out_path = pipeline.output_name(job_dir, stem, ext, src_hash)
         out_path.write_bytes(data)
+        written_paths[(name, src_hash)] = out_path
         sidecar = out_path.parent / (out_path.stem + '.json')
         sidecar.write_text(json.dumps(meta, indent=1), encoding='utf-8')
         job['results'].append({'name': name, 'output': out_path.name,
@@ -211,7 +249,13 @@ def _make_sink(job, job_dir):
         # the completed set (and resume skip it)
         _save_job(job, job_dir)
 
-    return sink
+    def sidecar_sink(name, stem, ext, src_hash, xmp_bytes):
+        out_path = written_paths.get((name, src_hash))
+        if out_path is None:
+            out_path = restored_dir / f'{stem}_restored{ext}'
+        archival.write_xmp_sidecar(out_path, xmp_bytes)
+
+    return sink, sidecar_sink
 
 
 def _run_job_thread(job, job_dir):
@@ -237,10 +281,12 @@ def _run_job_thread(job, job_dir):
         job['stage'] = 'starting'
         job['remaining'] = []
 
+        sink_fn, sidecar_sink_fn = _make_sink(job, job_dir)
+        extra_kwargs = _pipeline_extra_kwargs(job, sidecar_sink=sidecar_sink_fn)
         infos = pipeline.run_pipeline(
             paths, job['preset'], job['colorize'], job['upscale_bg'],
-            sink=_make_sink(job, job_dir), work_state=job, cancel=job['cancel'],
-            pause=job['pause'])
+            sink=sink_fn, work_state=job, cancel=job['cancel'],
+            pause=job['pause'], **extra_kwargs)
 
         resumed_anyway = job['pause']['flag'] and not any(
             i['status'] == 'paused' for i in infos)
@@ -279,6 +325,17 @@ class JobRequest(BaseModel):
     preset: str = 'balanced'
     colorize: bool = True
     upscale_bg: bool = False
+    output_format: str = 'auto'
+    bit_depth: int = 8
+    auto_tune_w: bool = False
+    identity_threshold: float = Field(
+        default=qa.DEFAULT_IDENTITY_THRESHOLD, ge=0.0, le=1.0
+    )
+    w_min: float | None = Field(default=None, ge=0.0, le=1.0)
+    w_max: float = Field(default=qa.DEFAULT_W_MAX, ge=0.0, le=1.0)
+    tune_max_steps: int = Field(default=qa.DEFAULT_TUNE_STEPS, ge=1, le=20)
+    preserve_xmp: bool = True
+    fallback_on_missing_codec: bool = False
 
 
 @app.post('/jobs')
@@ -289,10 +346,26 @@ def create_job(req: JobRequest):
         raise HTTPException(400, f'not a folder: {folder}')
     if req.preset not in pipeline.PRESETS:
         raise HTTPException(400, f'preset must be one of {pipeline.PRESET_ORDER}')
+    out_fmt = req.output_format.strip().lower()
+    if out_fmt not in archival.SUPPORTED_OUTPUT_FORMATS:
+        raise HTTPException(
+            400,
+            f'output_format must be one of {list(archival.SUPPORTED_OUTPUT_FORMATS)}',
+        )
+    if req.bit_depth not in (8, 16):
+        raise HTTPException(400, 'bit_depth must be 8 or 16')
+    if req.w_min is not None and req.w_min > req.w_max:
+        raise HTTPException(400, 'w_min must be <= w_max')
+    if not archival.codec_available(out_fmt) and not req.fallback_on_missing_codec:
+        raise HTTPException(
+            400,
+            f'{out_fmt.upper()} codec is not available; install the optional '
+            'Pillow codec plugin or enable fallback_on_missing_codec',
+        )
     with JOBS_LOCK:
         running = [j for j in JOBS.values() if j['status'] in ('queued', 'running')]
         if len(running) >= 8:
-            raise HTTPException(409, 'too many queued jobs (8) — resume or delete some first')
+            raise HTTPException(409, 'too many queued jobs (8) - resume or delete some first')
         job = {
             'id': time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6],
             'folder': str(folder),
@@ -300,6 +373,15 @@ def create_job(req: JobRequest):
             'preset': req.preset,
             'colorize': req.colorize,
             'upscale_bg': req.upscale_bg,
+            'output_format': out_fmt,
+            'bit_depth': req.bit_depth,
+            'auto_tune_w': req.auto_tune_w,
+            'identity_threshold': req.identity_threshold,
+            'w_min': req.w_min,
+            'w_max': req.w_max,
+            'tune_max_steps': req.tune_max_steps,
+            'preserve_xmp': req.preserve_xmp,
+            'fallback_on_missing_codec': req.fallback_on_missing_codec,
             'status': 'queued',
             'stage': 'queued', 'stage_done': 0, 'stage_total': 0,
             'done': 0, 'total': 0,
@@ -371,11 +453,22 @@ def rerun(req: RerunRequest):
             out_path.write_bytes(data)
             (job_dir / 'restored' / (out_path.stem + '.json')).write_text(
                 json.dumps(meta, indent=1), encoding='utf-8')
-            written.update({'output': out_path.name, 'flags': meta.get('flags', [])})
+            written.update({
+                'output': out_path.name,
+                'out_path': out_path,
+                'flags': meta.get('flags', []),
+            })
 
+        def sidecar_sink(name, stem, ext, src_hash, xmp_bytes):
+            out_path = written.get('out_path')
+            if out_path is not None:
+                archival.write_xmp_sidecar(out_path, xmp_bytes)
+
+        extra_kwargs = _pipeline_extra_kwargs(job, sidecar_sink=sidecar_sink)
         try:
             infos = pipeline.run_pipeline([src], new_preset, job['colorize'],
-                                          job['upscale_bg'], sink=sink)
+                                          job['upscale_bg'], sink=sink,
+                                          **extra_kwargs)
         finally:
             models.unload_all()
         info = infos[0]
@@ -386,6 +479,7 @@ def rerun(req: RerunRequest):
         if old_output and old_output != written['output']:
             (job_dir / 'restored' / old_output).unlink(missing_ok=True)
             (job_dir / 'restored' / (Path(old_output).stem + '.json')).unlink(missing_ok=True)
+            (job_dir / 'restored' / (Path(old_output).stem + '.xmp')).unlink(missing_ok=True)
         new_entry = {'name': req.name, 'output': written['output'],
                      'flags': written['flags']}
         if entry:
@@ -560,6 +654,9 @@ def export(req: ExportRequest):
             sidecar = src.parent / (Path(entry['output']).stem + '.json')
             if sidecar.is_file():
                 shutil.copy2(sidecar, export_dir / sidecar.name)
+            xmp_sidecar = archival.find_xmp_sidecar(src)
+            if xmp_sidecar is not None:
+                shutil.copy2(xmp_sidecar, export_dir / xmp_sidecar.name)
             copied += 1
     contact_sheet = job_dir / 'contact-sheet.pdf'
     if contact_sheet.is_file():

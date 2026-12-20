@@ -236,3 +236,24 @@ def get_bg_upsampler(bg_tile=400):
                 half=use_half,
                 device=device)
         return _models['bg']
+
+
+def get_arcface_evaluator(model_path=None):
+    """CPU-only ArcFace identity evaluator when local w600k_r50.onnx exists.
+
+    Never downloads weights from the internet and never allocates GPU memory.
+    Returns None if no local w600k_r50.onnx cache is found.
+    """
+    from . import qa
+
+    with _state_lock:
+        if model_path is None and 'arcface' in _models:
+            return _models['arcface']
+        resolved = qa.find_arcface_model_path(model_path)
+        if resolved is None:
+            return None
+        evaluator = qa.ArcFaceIdentityEvaluator(model_path=resolved)
+        if model_path is None:
+            _models['arcface'] = evaluator
+        log.info('ArcFace evaluator loaded from %s (%s)', resolved, evaluator.backend_name)
+        return evaluator
