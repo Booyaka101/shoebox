@@ -1,25 +1,28 @@
 """Per-image restoration pipeline for shoebox.
 
+Copyright (c) Christo Bosch (Booyaka101, cbosch101@gmail.com).
+
 Flow for one photo (originals are only ever opened for reading):
 
-  1. read (unicode-safe via np.fromfile + imdecode, 8-bit BGR)
+  1. read (unicode-safe via np.fromfile + imdecode with Pillow fallback)
   2. saturation heuristic decides colorization (already-color photos skip it)
   3. DeOldify artistic colorization when needed
-  4. CodeFormer face restore through FaceRestoreHelper; per-face inference
-     failures are flagged for review — CodeFormer's own except-branch pastes
-     the untouched face back and moves on silently, which is exactly what a
-     restoration tool must not do
+  4. CodeFormer face restore through FaceRestoreHelper, with optional
+     closed-loop 5-point aligned ArcFace identity auto-tuning over fidelity
+     weight w; per-face inference failures are flagged for review
   5. optional RealESRGAN x2 background (tiled), feeding the paste-back like
      inference_codeformer.py does with --bg_upsampler realesrgan
-  6. quality metrics and flags, then `sink(name, stem, ext, src_hash, meta,
-     data)` hands the caller the encoded output bytes — main.py writes them
-     to disk immediately, so a crash mid-job keeps every finished photo
+  6. quality metrics, flags, and lossless archival encoding (preserving
+     EXIF/XMP/IPTC + restoration provenance), then `sink(name, stem, ext,
+     src_hash, meta, data)` hands the caller the encoded output bytes
 
 Memory: only one photo's pixels are alive at a time. Inputs and intermediates
 are dropped as soon as a photo's output is handed to the sink, so folder size
 does not scale RAM. Cancellation is checked between photos and records the
 unprocessed ones as status 'cancelled' rather than failing them.
 """
+
+from __future__ import annotations
 
 import hashlib
 import io
@@ -32,37 +35,27 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from . import models, qa
+from . import __version__, archival, models, qa
 
 log = logging.getLogger(__name__)
 
-PIL_FORMATS = {'.jpg': 'JPEG', '.jpeg': 'JPEG', '.png': 'PNG', '.tif': 'TIFF',
-               '.tiff': 'TIFF', '.bmp': 'BMP', '.webp': 'WEBP'}
-
-ORIENTATION_TAG = 274  # baked into the pixels by imdecode; must not survive
+PIL_FORMATS = archival.EXT_TO_PIL_FORMAT
+ORIENTATION_TAG = archival.ORIENTATION_TAG
 
 
 def source_exif(path) -> bytes | None:
     """EXIF of the source scan, minus Orientation.
 
     cv2.imdecode applies the EXIF rotation, so the restored pixels are
-    upright — copying the tag would make other tools rotate them again.
+    upright; copying the tag would make other tools rotate them again.
     Everything else (dates, camera, GPS) is kept for archives and Immich
     timelines. Returns None for files without EXIF or on any read error.
     """
-    try:
-        with Image.open(path) as im:
-            exif = im.getexif()
-            if not exif:
-                return None
-            exif.pop(ORIENTATION_TAG, None)
-            return exif.tobytes() or None
-    except Exception as err:
-        log.debug('no EXIF read from %s: %s', path, err)
-        return None
+    return archival.extract_exif(path)
+
 
 PRESETS = {
-    # fidelity_weight: CodeFormer's w dial — higher = stay closer to the
+    # fidelity_weight: CodeFormer's w dial - higher = stay closer to the
     # original face, lower = let the model take over. render_factor drives
     # DeOldify's colorization resolution (in 16px units).
     'low': {'w': 0.2, 'render_factor': 21},
@@ -71,7 +64,9 @@ PRESETS = {
 }
 PRESET_ORDER = ['low', 'balanced', 'max']
 
-IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.bmp', '.webp'}
+IMAGE_EXTS = {
+    '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.bmp', '.webp', '.avif', '.jxl',
+}
 
 PIPELINE_LOCK = threading.Lock()  # one job (or rerun) at a time
 
@@ -93,14 +88,19 @@ def find_images(folder: Path):
 
 
 def read_image_bgr(path):
-    """cv2.imread fails on non-ASCII Windows paths; go through the bytes."""
+    """Unicode-safe image decode into 8-bit BGR with Pillow fallback for AVIF/JXL."""
     data = np.fromfile(str(path), dtype=np.uint8)
     if data.size == 0:
         raise ValueError('file is empty')
     img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-    if img is None:
-        raise ValueError('unreadable or corrupt image data')
-    return img
+    if img is not None:
+        return img
+    try:
+        with Image.open(io.BytesIO(data.tobytes())) as im:
+            rgb = np.asarray(im.convert('RGB'), dtype=np.uint8)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    except Exception as err:
+        raise ValueError('unreadable or corrupt image data') from err
 
 
 def sha256_of(path):
@@ -120,39 +120,102 @@ def output_name(job_dir, stem: str, ext: str, src_hash: str):
     return base
 
 
-def encode_image(img_bgr, ext: str, exif_bytes: bytes = None) -> bytes:
-    """JPEG/TIFF go through Pillow so source EXIF (minus orientation) rides
-    along; any Pillow failure falls back to the plain OpenCV encode."""
-    if ext in ('.jpg', '.jpeg', '.tif', '.tiff') and exif_bytes:
-        try:
-            rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-            im = Image.fromarray(rgb)
-            params = {'exif': exif_bytes}
-            if ext in ('.jpg', '.jpeg'):
-                params['quality'] = 95
-                params['subsampling'] = 1  # 4:2:2, like cv2's default
-            buf = io.BytesIO()
-            im.save(buf, format=PIL_FORMATS[ext], **params)
-            return buf.getvalue()
-        except Exception as err:
-            log.warning('EXIF-preserving encode failed (%s); writing without EXIF', err)
-    params = [cv2.IMWRITE_JPEG_QUALITY, 95] if ext in ('.jpg', '.jpeg') else []
-    ok, buf = cv2.imencode(ext, img_bgr, params)
-    if not ok:
-        raise ValueError(f'encoding failed for {ext}')
-    return buf.tobytes()
+def encode_image(
+    img_bgr,
+    ext: str,
+    exif_bytes: bytes | None = None,
+    *,
+    bit_depth: int = 8,
+    metadata: archival.MetadataPacket | None = None,
+    provenance: dict | None = None,
+    preserve_xmp: bool = False,
+    fallback_on_missing_codec: bool = False,
+) -> bytes:
+    """Encode an image with optional lossless EXIF/XMP/IPTC and 16-bit depth."""
+    pkt = metadata
+    if pkt is None:
+        pkt = archival.MetadataPacket(exif=exif_bytes)
+    elif exif_bytes and not pkt.exif:
+        pkt = archival.MetadataPacket(
+            exif=exif_bytes,
+            xmp=pkt.xmp,
+            iptc=pkt.iptc,
+            icc_profile=pkt.icc_profile,
+        )
+    should_embed_xmp = bool(preserve_xmp or pkt.xmp or provenance)
+    encoded = archival.encode_archival_image(
+        img_bgr,
+        ext,
+        bit_depth=bit_depth,
+        metadata=pkt,
+        provenance=provenance,
+        preserve_xmp=should_embed_xmp,
+        fallback_on_missing_codec=fallback_on_missing_codec,
+    )
+    return encoded.data
 
 
-def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
-                 cancel=None, pause=None):
+def _build_provenance(info: dict, output_ext: str, bit_depth: int) -> dict:
+    """Build XMP provenance dictionary from completed per-photo metadata."""
+    meta = info['meta']
+    models_meta = meta.get('models', {})
+    id_qa = meta.get('identity_qa')
+    min_cosine = None
+    if id_qa and id_qa.get('faces'):
+        min_cosine = round(
+            min(face['cosine_similarity'] for face in id_qa['faces']),
+            4,
+        )
+    return {
+        'version': __version__,
+        'source_hash': info['src_hash'],
+        'preset': meta['preset'],
+        'w': meta['w'],
+        'w_final': meta['w_final'],
+        'output_format': output_ext.lstrip('.').lower(),
+        'bit_depth': bit_depth,
+        'colorize_model': models_meta.get('colorize'),
+        'face_restore_model': models_meta.get('face_restore'),
+        'bg_upscale_model': models_meta.get('bg_upscale'),
+        'identity_qa_status': id_qa.get('status') if id_qa else None,
+        'identity_min_cosine': min_cosine,
+    }
+
+
+def run_pipeline(
+    paths,
+    preset,
+    colorize,
+    upscale_bg,
+    sink,
+    work_state=None,
+    cancel=None,
+    pause=None,
+    *,
+    auto_tune_w: bool = False,
+    identity_threshold: float = qa.DEFAULT_IDENTITY_THRESHOLD,
+    w_min: float | None = None,
+    w_max: float = qa.DEFAULT_W_MAX,
+    tune_max_steps: int = qa.DEFAULT_TUNE_STEPS,
+    tune_strategy: str = 'binary',
+    identity_evaluator=None,
+    output_format: str = 'auto',
+    bit_depth: int = 8,
+    preserve_xmp: bool = True,
+    fallback_on_missing_codec: bool = False,
+    sidecar_sink=None,
+):
     """Restore the given paths stage by stage. Returns one public info dict
     per path: {name, status: done|skipped|cancelled|paused, meta?, reason?}.
 
-    sink(name, stem, ext, src_hash, meta, data, exif) is called for every
-    finished photo, as soon as it is finished. paths must already exist.
-    A tripped pause flag leaves unprocessed photos as 'paused' so the caller
-    can record them and resume later; cancel marks them 'cancelled'.
+    sink(name, stem, ext, src_hash, meta, data) is called for every finished
+    photo, as soon as it is finished. When a container cannot embed XMP
+    natively and sidecar_sink is provided, sidecar_sink(name, stem, ext,
+    src_hash, xmp_bytes) receives the merged XMP sidecar bytes.
     """
+    if bit_depth not in (8, 16):
+        raise ValueError(f'bit_depth must be 8 or 16, got {bit_depth}')
+    archival.resolve_output_ext('.jpg', output_format)
 
     def cancelled():
         return bool(cancel and cancel.get('flag'))
@@ -175,19 +238,40 @@ def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
     w = presets['w']
     render_factor = presets['render_factor']
 
+    tune_enabled = bool(auto_tune_w or identity_evaluator is not None)
+    tune_config = None
+    if tune_enabled:
+        eff_w_min = float(w) if w_min is None else float(w_min)
+        eff_w_max = max(float(w_max), eff_w_min)
+        evaluator = (
+            identity_evaluator
+            if identity_evaluator is not None
+            else models.get_arcface_evaluator()
+        )
+        tune_config = {
+            'evaluator': evaluator,
+            'threshold': float(identity_threshold),
+            'w_min': eff_w_min,
+            'w_max': eff_w_max,
+            'max_steps': int(tune_max_steps),
+            'strategy': tune_strategy,
+        }
+
     # stage 0: read + measure inputs (drop pixel buffers immediately so RAM
     # stays flat regardless of folder size)
     infos = []
     for i, path in enumerate(paths):
         report('reading', i, len(paths))
+        metadata = archival.extract_metadata(path)
         info = {
             'name': path.name,
             'stem': path.stem,
-            'ext': '.jpg' if path.suffix.lower() in ('.jpg', '.jpeg') else '.png',
+            'ext': archival.resolve_output_ext(path.suffix.lower(), output_format),
             'src_hash': sha256_of(path),
             'errors': [],
             'status': 'pending',
-            'exif': source_exif(path),
+            'exif': metadata.exif,
+            '_metadata': metadata,
             '_path': path,
         }
         try:
@@ -249,9 +333,8 @@ def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
         _sweep_stopped(infos, paused, cancelled)
         report('colorizing', len(to_color), len(to_color))
 
-        # stage 2: face restoration (+ optional RealESRGAN background inside the
-        # paste-back, as CodeFormer's own script does), QA face count via the
-        # helper's own detector, metrics, write through the sink
+        # stage 2: face restoration (+ optional ArcFace w tuning + optional
+        # RealESRGAN background), QA face count, metrics, archival encode
         to_face = [n for n in infos if n['status'] == 'pending']
         if to_face:
             helper, net = models.get_codeformer()
@@ -268,11 +351,49 @@ def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
                     report('restoring faces', i, len(to_face), info['name'])
                     try:
                         info['_img'] = read_image_bgr(info.get('_stage1') or info['_path'])
-                        _restore_one(info, helper, net, bg, device, w, upscale_bg)
+                        _restore_one(
+                            info, helper, net, bg, device, w, upscale_bg,
+                            tune_config=tune_config,
+                        )
                         _finish_one(info, preset, w, render_factor, colorize, upscale_bg)
-                        data = encode_image(info.pop('_final'), info['ext'], info.get('exif'))
-                        sink(info['name'], info['stem'], info['ext'],
-                             info['src_hash'], info['meta'], data)
+                        provenance = (
+                            _build_provenance(info, info['ext'], bit_depth)
+                            if preserve_xmp
+                            else None
+                        )
+                        encoded = archival.encode_archival_image(
+                            info.pop('_final'),
+                            info['ext'],
+                            bit_depth=bit_depth,
+                            metadata=info.get('_metadata'),
+                            provenance=provenance,
+                            preserve_xmp=preserve_xmp,
+                            fallback_on_missing_codec=fallback_on_missing_codec,
+                        )
+                        info['ext'] = encoded.ext
+                        info['meta']['archival'] = {
+                            'format': encoded.format_name,
+                            'ext': encoded.ext,
+                            'bit_depth': encoded.bit_depth,
+                            'codec': encoded.codec,
+                            'exif_embedded': encoded.exif_embedded,
+                            'xmp_embedded': encoded.xmp_embedded,
+                            'iptc_embedded': encoded.iptc_embedded,
+                            'xmp_sidecar': bool(encoded.xmp_bytes and not encoded.xmp_embedded),
+                            'warnings': encoded.warnings,
+                        }
+                        if encoded.warnings and work_state is not None:
+                            work_state.setdefault('warnings', []).extend(encoded.warnings)
+                        sink(info['name'], info['stem'], encoded.ext,
+                             info['src_hash'], info['meta'], encoded.data)
+                        if sidecar_sink is not None and encoded.xmp_bytes and not encoded.xmp_embedded:
+                            sidecar_sink(
+                                info['name'],
+                                info['stem'],
+                                encoded.ext,
+                                info['src_hash'],
+                                encoded.xmp_bytes,
+                            )
                         info['status'] = 'done'
                     except Exception as err:
                         log.exception('processing failed for %s', info['name'])
@@ -281,11 +402,12 @@ def run_pipeline(paths, preset, colorize, upscale_bg, sink, work_state=None,
                     finally:
                         info.pop('_img', None)
                         info.pop('_det', None)
+                        info.pop('_metadata', None)
                         stage1 = info.pop('_stage1', None)
                         if stage1 is not None:
                             stage1.unlink(missing_ok=True)
             finally:
-                models.unload('face', 'bg')
+                models.unload('face', 'bg', 'arcface')
     report('restoring faces', len(to_face), len(to_face))
     _sweep_stopped(infos, paused, cancelled)
     return _public(infos)
@@ -304,17 +426,32 @@ def _sweep_stopped(infos, paused, cancelled):
                 info['status'] = 'cancelled'
 
 
-def _restore_one(info, helper, net, bg, device, w, upscale_bg):
-    """Face restoration for one image, mirroring inference_codeformer.py's
-    per-image body — except inference failures flag instead of passing the
-    original face through silently."""
+def _infer_codeformer_face(net, cropped_face_t, w_val: float, device):
+    """Run a single CodeFormer forward pass on one normalized face tensor."""
     import torch
-    from torchvision.transforms.functional import normalize
-    from facelib.utils.misc import img2tensor
     from basicsr.utils import tensor2img
+
+    with torch.no_grad():
+        output = net(cropped_face_t, w=w_val, adain=True)[0]
+        restored_face = tensor2img(output, rgb2bgr=True, min_max=(-1, 1))
+    del output
+    if getattr(device, 'type', str(device)) == 'cuda':
+        torch.cuda.empty_cache()
+    return restored_face.astype('uint8')
+
+
+def _restore_one(info, helper, net, bg, device, w, upscale_bg, tune_config=None):
+    """Face restoration for one image, mirroring inference_codeformer.py's
+    per-image body, with optional per-face ArcFace fidelity w auto-tuning.
+    Inference failures flag instead of passing the original face through."""
+    import torch
+    from facelib.utils.misc import img2tensor
+    from torchvision.transforms.functional import normalize
 
     info['face_count_in'] = 0
     info['errors'] = []
+    info['w_final'] = w
+    info['identity_drift'] = False
     info['_det'] = helper.face_detector
     helper.clean_all()
     helper.set_upscale_factor(2 if upscale_bg else 1)
@@ -329,24 +466,84 @@ def _restore_one(info, helper, net, bg, device, w, upscale_bg):
         info['errors'].append(f'face detection failed: {err}')
         info['face_count_in'] = 0
 
+    evaluator = tune_config.get('evaluator') if tune_config else None
+    face_reports: list[dict] = []
+
     for idx, cropped_face in enumerate(helper.cropped_faces):
         cropped_face_t = img2tensor(cropped_face / 255., bgr2rgb=True, float32=True)
         normalize(cropped_face_t, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
         cropped_face_t = cropped_face_t.unsqueeze(0).to(device)
         try:
-            with torch.no_grad():
-                output = net(cropped_face_t, w=w, adain=True)[0]
-                restored_face = tensor2img(output, rgb2bgr=True, min_max=(-1, 1))
-            del output
-            torch.cuda.empty_cache()
+            if tune_config is not None and evaluator is not None:
+                tuned = qa.tune_face_fidelity(
+                    cropped_face,
+                    lambda w_try, t=cropped_face_t: _infer_codeformer_face(net, t, w_try, device),
+                    evaluator,
+                    w_min=tune_config['w_min'],
+                    w_max=tune_config['w_max'],
+                    threshold=tune_config['threshold'],
+                    max_steps=tune_config['max_steps'],
+                    strategy=tune_config['strategy'],
+                )
+                restored_face = tuned.pop('restored_face')
+                tuned['face_index'] = idx
+                face_reports.append(tuned)
+            else:
+                restored_face = _infer_codeformer_face(net, cropped_face_t, w, device)
             helper.add_restored_face(restored_face.astype('uint8'), cropped_face)
         except Exception as err:
-            # the deliberate difference from upstream: record and flag, never
+            # deliberate difference from upstream: record and flag, never
             # paste the original face back pretending it was restored
             log.warning('CodeFormer inference failed for %s face %d: %s',
                         info['name'], idx, err)
             info['errors'].append(f'face {idx} restoration failed: {err}')
-            torch.cuda.empty_cache()
+            if getattr(device, 'type', str(device)) == 'cuda':
+                torch.cuda.empty_cache()
+
+    if tune_config is not None:
+        if evaluator is None:
+            info['identity_qa'] = {
+                'enabled': True,
+                'status': 'unavailable',
+                'reason': 'ArcFace weights w600k_r50.onnx not found in local cache',
+                'threshold': tune_config['threshold'],
+                'w_min': tune_config['w_min'],
+                'w_max': tune_config['w_max'],
+                'max_steps': tune_config['max_steps'],
+                'strategy': tune_config['strategy'],
+                'backend': None,
+                'faces': [],
+            }
+        elif not face_reports:
+            info['identity_qa'] = {
+                'enabled': True,
+                'status': 'no_faces',
+                'threshold': tune_config['threshold'],
+                'w_min': tune_config['w_min'],
+                'w_max': tune_config['w_max'],
+                'max_steps': tune_config['max_steps'],
+                'strategy': tune_config['strategy'],
+                'backend': getattr(evaluator, 'backend_name', 'custom'),
+                'faces': [],
+            }
+        else:
+            chosen_ws = [face['w_chosen'] for face in face_reports]
+            info['w_final'] = round(max(chosen_ws), 4)
+            any_fallback = any(not face['passed'] for face in face_reports)
+            any_tuned = any(face['status'] == 'tuned' for face in face_reports)
+            overall_status = 'fallback' if any_fallback else ('tuned' if any_tuned else 'pass')
+            info['identity_drift'] = any_fallback
+            info['identity_qa'] = {
+                'enabled': True,
+                'status': overall_status,
+                'threshold': tune_config['threshold'],
+                'w_min': tune_config['w_min'],
+                'w_max': tune_config['w_max'],
+                'max_steps': tune_config['max_steps'],
+                'strategy': tune_config['strategy'],
+                'backend': getattr(evaluator, 'backend_name', 'custom'),
+                'faces': face_reports,
+            }
 
     if not helper.cropped_faces:
         # no detectable faces: still apply background upscaling when requested
@@ -394,7 +591,9 @@ def _finish_one(info, preset, w, render_factor, colorize, upscale_bg):
         sharpness_out=info['sharpness_out'],
         was_gray=info['was_gray'],
         colorize_requested=bool(colorize),
-        restored_still_gray=info['chroma_out'] <= 10.0)
+        restored_still_gray=info['chroma_out'] <= 10.0,
+        identity_drift=bool(info.get('identity_drift', False)),
+    )
     info['meta'] = {
         'source_hash': info['src_hash'],
         'models': {
@@ -419,12 +618,15 @@ def _finish_one(info, preset, w, render_factor, colorize, upscale_bg):
         'errors': info['errors'],
         'flags': info['flags'],
     }
+    if 'identity_qa' in info:
+        info['meta']['identity_qa'] = info['identity_qa']
 
 
 def _count_faces(img_bgr, detector):
     """Count detectable faces on a restored image (QA mirror of the
     detector's own preprocessing in FaceRestoreHelper)."""
     import torch
+
     h, w = img_bgr.shape[:2]
     scale = 640 / min(h, w)
     interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR

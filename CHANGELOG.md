@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.0 - 2026-12-20
+
+Closed-loop 5-point ArcFace fidelity auto-tuning and lossless XMP 16-bit archival output.
+
+- **5-point aligned ArcFace identity QA and fidelity auto-tuning**: Added
+  Umeyama 5-point similarity alignment (`ARCFACE_TEMPLATE_112`,
+  `FFHQ_TEMPLATE_512`), local-cache-only `w600k_r50.onnx` CPU embedder
+  (`onnxruntime` / OpenCV DNN fallback), injectable `ArcFaceIdentityEvaluator`,
+  and bounded binary/grid search (`tune_face_fidelity`) over CodeFormer
+  fidelity `w` per face with safe fallback and `qa.IDENTITY_DRIFT` flagging.
+- **Lossless XMP metadata preservation and 16-bit archival outputs**: Added
+  `app/archival.py` preserving EXIF (Orientation-stripped), verbatim XMP XML
+  plus `shoebox:` / `xmpMM:History` restoration provenance (with `.xmp`
+  sidecar fallback), IPTC, and ICC profiles across 8/16-bit PNG, 8/16-bit
+  TIFF, AVIF, and JXL (with clear `CodecUnavailableError` or optional lossless
+  PNG fallback), keeping default 8-bit JPEG output backwards compatible.
+- **Immich and API integration**: Added archival MIME types (`image/avif`,
+  `image/jxl`, `image/tiff`) and `.xmp` `sidecarData` upload support in
+  `app/immich.py`, plus validated archival/auto-tune request options in
+  `app/main.py`.
+- Tests: 69/69 (45 baseline + 24 new ArcFace tuning and archival XMP tests).
+
 ## 1.0.7 - 2026-12-04
 
 Hardening and live UI polish.

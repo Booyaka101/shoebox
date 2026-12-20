@@ -23,5 +23,5 @@ jobs:
           pip install -r requirements.txt
       - name: Run unit and API tests
         run: |
-          pytest tests/test_main.py tests/test_immich.py -v
+          pytest tests/test_main.py tests/test_immich.py tests/test_arcface_tuning.py tests/test_archival_xmp.py -v
           pytest tests/test_pipeline.py -k "unit or preset_ladder" -v
