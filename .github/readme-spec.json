@@ -1,0 +1,67 @@
+{
+  "title": "shoebox",
+  "repo_slug": "shoebox",
+  "category": "PHOTO ARCHIVE RESTORER",
+  "meta_right": "v1.1.0 · PYTHON · MIT + 3P",
+  "tagline": "Local batch photo-archive restorer with DeOldify, CodeFormer face tuning, QA flags, and Immich push.",
+  "schematic": "media",
+  "status": "ok",
+  "metrics": [
+    ["VERSION", "v1.1.0"],
+    ["MODELS", "DeOldify + CodeFormer"],
+    ["ARCHIVE", "8/16-bit XMP · EXIF"],
+    ["RUNTIME", "Local · 127.0.0.1"]
+  ],
+  "buttons": [
+    {"label": "QUICK START", "primary": true},
+    {"label": "RELEASE v1.1.0"},
+    {"label": "PIPELINE & QA"}
+  ],
+  "pipeline": [
+    {
+      "title": "Scan & Prep",
+      "lines": ["Decode + orient bake", "Keep source untouched"]
+    },
+    {
+      "title": "Colorize",
+      "lines": ["Saturation heuristic", "DeOldify artistic"]
+    },
+    {
+      "title": "Faces & Tune",
+      "lines": ["CodeFormer + ArcFace", "Bounded w auto-tune"],
+      "accent": true
+    },
+    {
+      "title": "Upscale & QA",
+      "lines": ["RealESRGAN 2x pass", "Flags + JSON sidecar"]
+    },
+    {
+      "title": "Export & Push",
+      "lines": ["8/16-bit XMP + PDF", "Immich album upload"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "V1.1.0 / VERIFIED LOCALLY",
+    "rows": [
+      {"label": "Test suite (v1.1.0)", "pct": 1.0, "value": "69 / 69 passing", "tone": "forest"},
+      {"label": "LOC sample run (RTX 4090)", "pct": 0.83, "value": "5 restored · 1 skipped", "tone": "accent"},
+      {"label": "Model weights (first run)", "pct": 0.90, "value": "~900 MB cached once", "tone": "neutral"},
+      {"label": "Baseline VRAM target", "pct": 0.40, "value": "4 GB+ NVIDIA GPU", "tone": "neutral"}
+    ]
+  },
+  "demo": {
+    "title": "shoebox · run.bat",
+    "lines": [
+      {"kind": "cmd", "text": "run.bat   # starts UI at http://127.0.0.1:8545"},
+      {"kind": "dim", "text": "job 20261003-124214-89d303  (balanced w=0.5, colorize, 2x upscale, RTX 4090)"},
+      {"kind": "ok", "text": "restored: 5   flagged: 3   skipped: 1"},
+      {"kind": "accent", "text": "1936-migrant-family-nipomo.jpg   faces 4->1  flagged (faces, sharpness)"},
+      {"kind": "ok", "text": "1939-sisters-san-antonio.jpg     faces 2->2  sharp 430->382   clean"},
+      {"kind": "ok", "text": "1942-greenbelt-family-stroll.jpg faces 3->3  sharp 1389->1192 clean"},
+      {"kind": "dim", "text": "corrupt.jpg                      skipped: unreadable or corrupt image data"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true
+  }
+}
