@@ -490,3 +490,201 @@ def test_pairs_handles_missing_source_folder(client, tmp_path):
     assert body['missing_before'] == 1
     assert body['pairs'][0]['before'] is None
     assert body['pairs'][0]['after'].startswith('/img/after?')
+
+
+def test_status_exposes_capabilities_and_ui_controls_wired(client):
+    r = client.get('/status')
+    assert r.status_code == 200
+    caps = r.json()['capabilities']
+    assert set(caps['codecs']) == {'jpeg', 'png', 'tiff', 'avif', 'jxl'}
+    assert caps['codecs']['jpeg'] is True
+    assert caps['codecs']['png'] is True
+    assert caps['codecs']['tiff'] is True
+    assert isinstance(caps['arcface_available'], bool)
+
+    html = client.get('/').text
+    for token in (
+        'id="output_format"',
+        'id="bit_depth_8"',
+        'id="bit_depth_16"',
+        'id="preserve_xmp"',
+        'id="fallback_on_missing_codec"',
+        'id="auto_tune_w"',
+        'id="identity_threshold"',
+        'id="w_min"',
+        'id="w_max"',
+        'id="tune_max_steps"',
+        'output_format: outFmt',
+        'bit_depth: bitDepth',
+        'preserve_xmp: preserveXmp',
+        'fallback_on_missing_codec: fallbackCodec',
+        'auto_tune_w: autoTune',
+        'identity_threshold: idThreshold',
+        'w_min: wMin',
+        'w_max: wMax',
+        'tune_max_steps: maxSteps',
+        'identity drift',
+        'id="lb_meta"',
+    ):
+        assert token in html, f'missing expected UI token: {token}'
+
+
+def test_create_job_validates_effective_w_min_against_w_max(client, tmp_path):
+    folder = _fake_folder(tmp_path)
+    # preset='max' has w=0.9, so w_min=None with w_max=0.8 must return 400
+    r = client.post('/jobs', json={
+        'folder': str(folder),
+        'preset': 'max',
+        'w_min': None,
+        'w_max': 0.8,
+    })
+    assert r.status_code == 400
+    assert '0.9' in r.json()['detail']
+
+    # Explicit w_min below w_max is allowed even on preset='max'
+    r_ok = client.post('/jobs', json={
+        'folder': str(folder),
+        'preset': 'max',
+        'w_min': 0.4,
+        'w_max': 0.8,
+    })
+    assert r_ok.status_code == 200
+    _wait_status(client, r_ok.json()['job_id'], ('done',), timeout=15)
+
+
+def test_resume_enforces_lock_queue_cap_and_updates_active_job(client, tmp_path, monkeypatch):
+    import concurrent.futures
+
+    folder = _make_folder(client, tmp_path, 3)
+    # Prevent the worker from draining jobs while we verify queue cap accounting
+    monkeypatch.setattr(app_main._job_queue, 'put', lambda _item: None)
+
+    for i in range(app_main.MAX_QUEUED_JOBS):
+        jid = f'active-{i}'
+        app_main.JOBS[jid] = {
+            'id': jid,
+            'folder': str(folder),
+            'folder_name': folder.name,
+            'status': 'queued',
+            'started': float(i),
+            'results': [],
+            'skipped': [],
+            'cancelled': [],
+            'remaining': ['p0.jpg'],
+            'warnings': [],
+        }
+
+    paused_a = {
+        'id': 'paused-a',
+        'folder': str(folder),
+        'folder_name': folder.name,
+        'status': 'paused',
+        'started': 10.0,
+        'results': [],
+        'skipped': [],
+        'cancelled': [],
+        'remaining': ['p0.jpg'],
+        'warnings': [],
+        'cancel': {'flag': False},
+        'pause': {'flag': True},
+    }
+    paused_b = dict(paused_a, id='paused-b', started=11.0, remaining=['p1.jpg'])
+    app_main.JOBS['paused-a'] = paused_a
+    app_main.JOBS['paused-b'] = paused_b
+
+    # Full queue (8 active) rejects /resume with 409
+    assert client.post('/resume', json={'job_id': 'paused-a'}).status_code == 409
+
+    # Free exactly one slot and race two /resume calls concurrently
+    app_main.JOBS['active-0']['status'] = 'done'
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(client.post, '/resume', json={'job_id': 'paused-a'})
+        f2 = pool.submit(client.post, '/resume', json={'job_id': 'paused-b'})
+        statuses = sorted([f1.result().status_code, f2.result().status_code])
+    assert statuses == [200, 409]
+
+    winner = 'paused-a' if app_main.JOBS['paused-a']['status'] == 'queued' else 'paused-b'
+    assert app_main._active_job_id == winner
+    assert client.get('/status').json()['job']['id'] == winner
+
+    # Racing two /resume calls on the same paused job also allows only one winner
+    app_main.JOBS['active-1']['status'] = 'done'
+    loser = 'paused-b' if winner == 'paused-a' else 'paused-a'
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(client.post, '/resume', json={'job_id': loser})
+        f2 = pool.submit(client.post, '/resume', json={'job_id': loser})
+        same_statuses = sorted([f1.result().status_code, f2.result().status_code])
+    assert same_statuses == [200, 409]
+
+
+def test_contactsheet_registers_optional_codecs_and_handles_missing(tmp_path, monkeypatch):
+    from PIL import Image, ImageFile
+
+    # 1. Missing codec file is skipped cleanly while writing a valid PDF
+    called = []
+    orig_register = sheet.archival.register_optional_codecs
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            sheet.archival,
+            'register_optional_codecs',
+            lambda: (called.append(True), orig_register()),
+        )
+        good = tmp_path / 'ok.png'
+        Image.new('RGB', (16, 16), (30, 120, 200)).save(good)
+        fake_avif = tmp_path / 'missing_codec.avif'
+        fake_avif.write_bytes(b'not-a-real-avif-without-plugin')
+        out_pdf = tmp_path / 'sheet.pdf'
+        pages = sheet.build([good, fake_avif], out_pdf)
+    assert called == [True]
+    assert pages == 1
+    assert out_pdf.read_bytes()[:5] == b'%PDF-'
+
+    # 2. Lazy optional plugin registration unlocks opening a custom .jxl image
+    opened = []
+    registered = []
+
+    class _FakeJxlImageFile(ImageFile.ImageFile):
+        format = 'JXL'
+        format_description = 'Fake JXL'
+
+        def _open(self):
+            opened.append(True)
+            self._mode = 'RGB'
+            self._size = (16, 16)
+            raw = Image.new('RGB', (16, 16), (200, 90, 40)).tobytes()
+            self.im = Image.core.new('RGB', (16, 16))
+            self.im.frombytes(raw)
+            self.tile = []
+
+    prev_open = Image.OPEN.pop('JXL', None)
+    prev_ext = Image.EXTENSION.pop('.jxl', None)
+    real_try = sheet.archival._try_register_optional_codec
+    try:
+        def _spy_try(fmt):
+            if fmt == 'JXL':
+                registered.append(True)
+                Image.register_open(
+                    'JXL', _FakeJxlImageFile, lambda prefix: prefix.startswith(b'FAKEJXL')
+                )
+                Image.register_extension('JXL', '.jxl')
+            else:
+                real_try(fmt)
+
+        monkeypatch.setattr(sheet.archival, '_try_register_optional_codec', _spy_try)
+        jxl_file = tmp_path / 'sample.jxl'
+        jxl_file.write_bytes(b'FAKEJXL-payload')
+        jxl_pdf = tmp_path / 'sheet_jxl.pdf'
+        pages = sheet.build([jxl_file], jxl_pdf)
+        assert registered == [True]
+        assert opened == [True]
+        assert pages == 1
+        assert jxl_pdf.read_bytes()[:5] == b'%PDF-'
+    finally:
+        if prev_open is None:
+            Image.OPEN.pop('JXL', None)
+        else:
+            Image.OPEN['JXL'] = prev_open
+        if prev_ext is None:
+            Image.EXTENSION.pop('.jxl', None)
+        else:
+            Image.EXTENSION['.jxl'] = prev_ext

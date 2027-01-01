@@ -20,8 +20,32 @@
   h2 { font-size:15px; margin:0 0 12px; text-transform:uppercase; letter-spacing:.06em;
        color:var(--dim); }
   label { display:block; font-size:13px; color:var(--dim); margin:8px 0 4px; }
-  input[type=text], input[type=password], select { width:100%; padding:8px 10px; border-radius:6px;
-        border:1px solid var(--line); background:#12141a; color:var(--text); font-size:14px; }
+  input[type=text], input[type=password], input[type=number], select { width:100%; padding:8px 10px;
+        border-radius:6px; border:1px solid var(--line); background:#12141a; color:var(--text);
+        font-size:14px; }
+  input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible {
+        outline:2px solid var(--accent); outline-offset:2px; }
+  input[aria-invalid="true"], input:user-invalid { border-color:var(--bad); }
+  details.opts { margin:12px 0 6px; border:1px solid var(--line); border-radius:8px;
+                 background:#171a20; padding:8px 12px; }
+  details.opts summary { cursor:pointer; font-size:13px; font-weight:600; color:var(--text);
+                         list-style-position:inside; user-select:none; }
+  details.opts[open] summary { margin-bottom:10px; }
+  .opts-body { display:flex; flex-direction:column; gap:10px; }
+  .opts-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; }
+  .opts-field label { margin:0 0 4px; }
+  .opts-hint { display:block; font-size:11px; color:var(--dim); margin-top:2px; }
+  fieldset.bitdepth { border:1px solid var(--line); border-radius:6px; padding:4px 10px 6px;
+                      margin:0; display:flex; gap:12px; align-items:center; }
+  fieldset.bitdepth legend { font-size:12px; color:var(--dim); padding:0 4px; }
+  fieldset.bitdepth label { display:flex; gap:5px; align-items:center; color:var(--text);
+                            font-size:13px; margin:0; cursor:pointer; }
+  fieldset.bitdepth input:disabled + span { color:var(--dim); opacity:.6; }
+  .caps { display:flex; flex-wrap:wrap; gap:6px; align-items:center; font-size:12px; }
+  .caps .badge { margin-left:0; }
+  .badge.ok { background:#1a3a1e; color:#a0e0a8; }
+  .badge.bad { background:#4a1a1a; color:#f0a0a0; }
+  .badge.info { background:#203048; color:#9ec4f0; }
   button { padding:8px 16px; border-radius:6px; border:1px solid var(--line);
            background:#2a2f38; color:var(--text); font-size:14px; cursor:pointer; }
   button:hover:not(:disabled) { background:#343a45; }
@@ -71,6 +95,8 @@
   .chip { display:inline-block; background:#4a1a1a; color:#f0a0a0; border-radius:4px;
           font-size:12px; padding:1px 6px; margin:4px 4px 0 0; }
   .chip.clean { background:#1a3a1e; color:#a0e0a8; }
+  .chip.tuned { background:#203048; color:#9ec4f0; }
+  .chip.fmt { background:#2a2f38; color:var(--dim); }
   .hidden { display:none; }
   .msg { font-size:13px; color:var(--dim); margin-top:6px; white-space:pre-wrap; }
   #queue .card { margin-bottom:10px; }
@@ -91,6 +117,7 @@
             background:var(--panel); border-top:1px solid var(--line); flex-wrap:wrap; }
   #lb_bar input[type=range] { flex:1; min-width:200px; }
   #lb_name { font-size:13px; word-break:break-all; }
+  #lb_meta { font-size:12px; color:var(--dim); }
   #lb_close { position:absolute; top:10px; right:14px; font-size:20px; z-index:2;
               background:rgba(0,0,0,.6); }
   .lb_nav { font-size:18px; padding:6px 14px; }
@@ -125,9 +152,67 @@
       <label><input type="checkbox" id="colorize" checked> colorize black &amp; white photos</label>
       <label><input type="checkbox" id="upscale"> upscale background 2× (slower)</label>
       <span class="grow"></span>
-      <button class="primary" id="start">Start</button>
+      <button type="button" class="primary" id="start">Start</button>
     </div>
-    <div class="msg" id="startmsg"></div>
+    <details class="opts" id="archival_details">
+      <summary>Archival &amp; Identity QA <span class="badge" id="archival_summary">auto · 8-bit · XMP</span></summary>
+      <div class="opts-body">
+        <div class="caps" id="caps_row" aria-live="polite">
+          <span class="badge" id="cap_arcface">ArcFace: checking…</span>
+          <span id="codec_badges" class="caps"></span>
+        </div>
+        <div class="opts-grid">
+          <div class="opts-field">
+            <label for="output_format">Output format</label>
+            <select id="output_format" name="output_format" aria-describedby="fmt_hint">
+              <option value="auto">auto (match source / PNG)</option>
+              <option value="jpeg">JPEG (8-bit)</option>
+              <option value="png">PNG (lossless)</option>
+              <option value="tiff">TIFF (archival)</option>
+              <option value="avif">AVIF</option>
+              <option value="jxl">JXL</option>
+            </select>
+            <span class="opts-hint" id="fmt_hint">AVIF/JXL require optional Pillow codec plugins unless fallback is enabled.</span>
+          </div>
+          <div class="opts-field">
+            <fieldset class="bitdepth">
+              <legend>Bit depth</legend>
+              <label><input type="radio" name="bit_depth" id="bit_depth_8" value="8" checked><span>8-bit</span></label>
+              <label><input type="radio" name="bit_depth" id="bit_depth_16" value="16" disabled><span>16-bit</span></label>
+            </fieldset>
+            <span class="opts-hint" id="depth_hint">16-bit is enabled for PNG and TIFF output.</span>
+          </div>
+        </div>
+        <div class="row toggles">
+          <label><input type="checkbox" id="preserve_xmp" name="preserve_xmp" checked> preserve XMP metadata &amp; provenance</label>
+          <label><input type="checkbox" id="fallback_on_missing_codec" name="fallback_on_missing_codec"> fall back to PNG if codec missing</label>
+          <label><input type="checkbox" id="auto_tune_w" name="auto_tune_w"> auto-tune ArcFace fidelity (w)</label>
+        </div>
+        <div class="opts-grid hidden" id="autotune_opts">
+          <div class="opts-field">
+            <label for="identity_threshold">Identity threshold</label>
+            <input type="number" id="identity_threshold" name="identity_threshold" min="0" max="1" step="0.01" value="0.65">
+            <span class="opts-hint">Cosine similarity floor (0.0 to 1.0).</span>
+          </div>
+          <div class="opts-field">
+            <label for="w_min">w_min (optional)</label>
+            <input type="number" id="w_min" name="w_min" min="0" max="1" step="0.01" placeholder="preset default (0.5)" aria-describedby="wmin_hint">
+            <span class="opts-hint" id="wmin_hint">Blank uses active preset w (0.5).</span>
+          </div>
+          <div class="opts-field">
+            <label for="w_max">w_max</label>
+            <input type="number" id="w_max" name="w_max" min="0" max="1" step="0.01" value="0.95">
+            <span class="opts-hint">Upper fidelity bound (must be &ge; w_min).</span>
+          </div>
+          <div class="opts-field">
+            <label for="tune_max_steps">Max tune steps</label>
+            <input type="number" id="tune_max_steps" name="tune_max_steps" min="1" max="20" step="1" value="5">
+            <span class="opts-hint">Bounded search steps per face (1 to 20).</span>
+          </div>
+        </div>
+      </div>
+    </details>
+    <div class="msg" id="startmsg" role="status" aria-live="polite"></div>
     <div class="row hidden" id="historyrow" style="margin-top:8px">
       <label for="history" style="margin:0">Previous jobs</label>
       <select id="history" style="flex:1; padding:6px; background:#12141a; color:var(--text); border:1px solid var(--line); border-radius:6px"></select>
@@ -208,6 +293,7 @@
     <input type="range" id="lb_range" min="0" max="100" value="50">
     <button class="lb_nav" id="lb_next" title="Next (→)">→</button>
     <span id="lb_name"></span>
+    <span id="lb_meta"></span>
   </div>
 </div>
 
@@ -248,11 +334,91 @@ function showWarnings(job) {
   } else box.classList.remove('show');
 }
 
+const PRESET_W = {low: 0.2, balanced: 0.5, max: 0.9};
+const FORMAT_LABELS = {
+  auto: 'auto (match source / PNG)',
+  jpeg: 'JPEG (8-bit)',
+  png: 'PNG (lossless)',
+  tiff: 'TIFF (archival)',
+  avif: 'AVIF',
+  jxl: 'JXL',
+};
+let serverCapabilities = null;
+
+function selectedPreset() {
+  const checked = document.querySelector('input[name=preset]:checked');
+  return checked ? checked.value : 'balanced';
+}
+
+function selectedBitDepth() {
+  const el = $('bit_depth_16');
+  return el && !el.disabled && el.checked ? 16 : 8;
+}
+
+function parseNumberOr(raw, fallback) {
+  const n = Number(raw);
+  return raw !== '' && Number.isFinite(n) ? n : fallback;
+}
+
+function syncArchivalControls() {
+  const fmt = $('output_format').value;
+  const allow16 = fmt === 'png' || fmt === 'tiff';
+  const bit16 = $('bit_depth_16');
+  bit16.disabled = !allow16;
+  if (!allow16 && bit16.checked) $('bit_depth_8').checked = true;
+  $('depth_hint').textContent = allow16
+    ? '16-bit lossless output preserves full tonal range.'
+    : '16-bit is enabled for PNG and TIFF output.';
+  const autoTune = $('auto_tune_w').checked;
+  show($('autotune_opts'), autoTune);
+  const presetW = PRESET_W[selectedPreset()] ?? 0.5;
+  $('w_min').placeholder = `preset default (${presetW})`;
+  $('wmin_hint').textContent = `Blank uses active preset w (${presetW}).`;
+  const parts = [fmt, `${selectedBitDepth()}-bit`];
+  if ($('preserve_xmp').checked) parts.push('XMP');
+  if (autoTune) parts.push('ArcFace auto-w');
+  $('archival_summary').textContent = parts.join(' · ');
+}
+
+function clearTuneValidity() {
+  $('w_min').removeAttribute('aria-invalid');
+  $('w_max').removeAttribute('aria-invalid');
+}
+
+function updateCapabilities(caps) {
+  if (!caps) return;
+  serverCapabilities = caps;
+  const codecs = caps.codecs || {};
+  const badgeWrap = $('codec_badges');
+  badgeWrap.innerHTML = '';
+  for (const fmt of ['jpeg', 'png', 'tiff', 'avif', 'jxl']) {
+    const avail = Boolean(codecs[fmt]);
+    const span = document.createElement('span');
+    span.className = 'badge ' + (avail ? 'ok' : 'warn');
+    span.textContent = `${fmt.toUpperCase()}: ${avail ? 'ready' : 'missing'}`;
+    badgeWrap.appendChild(span);
+    const opt = $('output_format').querySelector(`option[value="${fmt}"]`);
+    if (opt) {
+      const base = FORMAT_LABELS[fmt] || fmt.toUpperCase();
+      opt.textContent = avail ? base : `${base} (plugin missing)`;
+    }
+  }
+  const arcBadge = $('cap_arcface');
+  if (caps.arcface_available) {
+    arcBadge.className = 'badge ok';
+    arcBadge.textContent = `ArcFace: ready (${caps.arcface_model || 'w600k_r50.onnx'})`;
+  } else {
+    arcBadge.className = 'badge warn';
+    arcBadge.textContent = 'ArcFace: w600k_r50.onnx not cached';
+  }
+}
+
 async function initStatus() {
   try {
     const s = await api('/status');
     $('device').textContent = s.device;
     $('ver').textContent = 'v' + s.version;
+    updateCapabilities(s.capabilities);
     if (s.device_warning) banner(s.device_warning);
     if (s.job) {
       jobId = s.job.id;
@@ -261,6 +427,18 @@ async function initStatus() {
     }
   } catch (e) { banner('server error: ' + e.message); }
 }
+
+$('output_format').onchange = syncArchivalControls;
+$('bit_depth_8').onchange = syncArchivalControls;
+$('bit_depth_16').onchange = syncArchivalControls;
+$('preserve_xmp').onchange = syncArchivalControls;
+$('auto_tune_w').onchange = () => { clearTuneValidity(); syncArchivalControls(); };
+for (const r of document.querySelectorAll('input[name=preset]')) {
+  r.onchange = () => { clearTuneValidity(); syncArchivalControls(); };
+}
+$('w_min').addEventListener('input', clearTuneValidity);
+$('w_max').addEventListener('input', clearTuneValidity);
+syncArchivalControls();
 
 $('browse').onclick = async () => {
   try {
@@ -279,13 +457,45 @@ $('sample').onclick = async () => {
 
 $('start').onclick = async () => {
   $('startmsg').textContent = '';
+  clearTuneValidity();
+  const preset = selectedPreset();
+  const outFmt = $('output_format').value;
+  const bitDepth = selectedBitDepth();
+  const preserveXmp = $('preserve_xmp').checked;
+  const fallbackCodec = $('fallback_on_missing_codec').checked;
+  const autoTune = $('auto_tune_w').checked;
+  const idThreshold = parseNumberOr($('identity_threshold').value.trim(), 0.65);
+  const wMinRaw = $('w_min').value.trim();
+  const wMin = wMinRaw === '' ? null : parseNumberOr(wMinRaw, null);
+  const wMax = parseNumberOr($('w_max').value.trim(), 0.95);
+  const maxSteps = Math.max(1, Math.min(20, Math.round(parseNumberOr($('tune_max_steps').value.trim(), 5))));
+  const effectiveWMin = wMin === null ? (PRESET_W[preset] ?? 0.5) : wMin;
+  if (effectiveWMin > wMax) {
+    $('w_max').setAttribute('aria-invalid', 'true');
+    if (wMin !== null) $('w_min').setAttribute('aria-invalid', 'true');
+    $('archival_details').open = true;
+    show($('autotune_opts'), true);
+    $('startmsg').textContent = `Effective w_min (${effectiveWMin}) must be <= w_max (${wMax}).`;
+    $('w_max').focus();
+    return;
+  }
   const btn = $('start');
   btn.disabled = true;
-  const preset = document.querySelector('input[name=preset]:checked').value;
   try {
     const r = await api('/jobs', {
       folder: $('folder').value.trim(),
-      preset, colorize: $('colorize').checked, upscale_bg: $('upscale').checked,
+      preset,
+      colorize: $('colorize').checked,
+      upscale_bg: $('upscale').checked,
+      output_format: outFmt,
+      bit_depth: bitDepth,
+      preserve_xmp: preserveXmp,
+      fallback_on_missing_codec: fallbackCodec,
+      auto_tune_w: autoTune,
+      identity_threshold: idThreshold,
+      w_min: wMin,
+      w_max: wMax,
+      tune_max_steps: maxSteps,
     });
     jobId = r.job_id; running = true;
     if (r.queued_behind > 0) $('startmsg').textContent =
@@ -401,12 +611,58 @@ async function refreshFromPairs() {
   renderGallery(p.pairs, p.summary, p);
 }
 
+function archivalLabel(meta) {
+  const arch = meta && meta.archival;
+  if (!arch || !arch.format) return '';
+  const depth = arch.bit_depth ? `${arch.bit_depth}-bit` : '';
+  return [String(arch.format).toUpperCase(), depth].filter(Boolean).join(' ');
+}
+
+function minIdentityCosine(meta) {
+  const faces = meta && meta.identity_qa && meta.identity_qa.faces;
+  if (!Array.isArray(faces) || !faces.length) return null;
+  let best = null;
+  for (const f of faces) {
+    if (typeof f.cosine_similarity === 'number') {
+      best = best === null ? f.cosine_similarity : Math.min(best, f.cosine_similarity);
+    }
+  }
+  return best;
+}
+
 function metaLine(meta) {
   meta = meta || {};
   const v = (x) => x === undefined || x === null ? '—' : x;
+  const wBase = meta.w;
+  const wFinal = meta.w_final ?? wBase;
+  const wText = (wBase !== undefined && wFinal !== undefined && wFinal !== wBase)
+    ? `w=${v(wBase)}→${v(wFinal)}`
+    : `w=${v(wFinal)}`;
+  const fmt = archivalLabel(meta);
+  const idSim = minIdentityCosine(meta);
+  const idText = idSim !== null ? ` · id ${idSim.toFixed(3)}` : '';
+  const fmtText = fmt ? ` · ${fmt}` : '';
   const outDims = (meta.w_out && meta.w_out !== meta.w_in)
     ? ` · out ${v(meta.w_out)}×${v(meta.h_out)}` : '';
-  return `w=${v(meta.w_final ?? meta.w)} · faces ${v(meta.face_count_in)}→${v(meta.face_count_out)} · sharp ${v(meta.sharpness_in)}→${v(meta.sharpness_out)}${outDims}`;
+  return `${wText} · faces ${v(meta.face_count_in)}→${v(meta.face_count_out)} · sharp ${v(meta.sharpness_in)}→${v(meta.sharpness_out)}${outDims}${idText}${fmtText}`;
+}
+
+function metaChips(pair) {
+  const meta = pair.meta || {};
+  const out = [];
+  const fmt = archivalLabel(meta);
+  if (fmt) out.push(`<span class="chip fmt">${escHtml(fmt)}</span>`);
+  const idQa = meta.identity_qa;
+  if (idQa && idQa.enabled) {
+    if (idQa.status === 'tuned') {
+      out.push(`<span class="chip tuned">w tuned: ${escHtml(meta.w_final ?? meta.w)}</span>`);
+    } else if (idQa.status === 'fallback') {
+      out.push('<span class="chip">identity drift</span>');
+    } else if (idQa.status === 'unavailable') {
+      out.push('<span class="chip fmt">ArcFace unavailable</span>');
+    }
+  }
+  return out.join('');
 }
 
 function renderGallery(pairs, summary, meta) {
@@ -416,7 +672,18 @@ function renderGallery(pairs, summary, meta) {
   for (let i = 0; i < pairs.length; i++) {
     const pair = pairs[i];
     seen.add(pair.name);
-    const sig = (pair.before || '') + '|' + pair.after + '|' + (pair.flags || []).join(',');
+    const pm = pair.meta || {};
+    const pa = pm.archival || {};
+    const pq = pm.identity_qa || {};
+    const sig = [
+      pair.before || '',
+      pair.after,
+      (pair.flags || []).join(','),
+      pm.w_final ?? '',
+      pa.format || '',
+      pa.bit_depth || '',
+      pq.status || '',
+    ].join('|');
     const old = renderedCards.get(pair.name);
     let el = old;
     if (!old || old.dataset.sig !== sig) {
@@ -514,7 +781,7 @@ function card(pair, queued) {
     </div>
     <div class="body">
       <div class="name">${escHtml(pair.name)}</div>
-      <div>${chips}</div>
+      <div>${chips}${metaChips(pair)}</div>
       <div class="kv">${escHtml(metaLine(pair.meta))}</div>
       <button class="viewlarge" style="margin-top:6px">View large</button>
       ${queued ? '<button class="rerun" style="margin-top:6px">Re-run at higher fidelity</button>' : ''}
@@ -593,6 +860,24 @@ function showLb() {
   const pos = `${lbIndex + 1} / ${lbList.length}`;
   $('lb_name').textContent = `${pos} · ${pair.name}` + (pair.flags && pair.flags.length
     ? ' — ' + pair.flags.join(' · ') : '');
+  const infoParts = [];
+  const meta = pair.meta || {};
+  const fmt = archivalLabel(meta);
+  if (fmt) infoParts.push(fmt);
+  if (meta.w_final !== undefined && meta.w_final !== null) {
+    infoParts.push(
+      meta.w !== undefined && meta.w !== meta.w_final
+        ? `w=${meta.w}→${meta.w_final}`
+        : `w=${meta.w_final}`
+    );
+  }
+  const idQa = meta.identity_qa;
+  if (idQa && idQa.enabled) {
+    const idSim = minIdentityCosine(meta);
+    const simSuffix = idSim !== null ? ` (${idSim.toFixed(3)})` : '';
+    infoParts.push(`id: ${idQa.status}${simSuffix}`);
+  }
+  $('lb_meta').textContent = infoParts.join(' · ');
   setSplit(hasBefore ? 50 : 0);
 }
 function setSplit(pct) {

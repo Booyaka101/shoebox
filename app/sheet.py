@@ -8,6 +8,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from . import archival
+
 log = logging.getLogger(__name__)
 
 COLS, ROWS = 3, 4
@@ -36,6 +38,7 @@ def _caption_font():
 
 def build(files, out_path: Path, per_page: int = COLS * ROWS) -> int:
     """Write a paginated PDF of labelled thumbnails; returns the page count."""
+    archival.register_optional_codecs()
     pages = []
     font = _caption_font()
     for start in range(0, len(files), per_page):

@@ -486,3 +486,241 @@ def test_api_archival_validation_and_export_xmp_sidecar(tmp_path, monkeypatch):
         export_dir = results / job_id / 'export'
         assert (export_dir / out_name).is_file()
         assert (export_dir / sidecar.name).is_file()
+
+
+def _make_full_exif_bytes(byte_order: str = 'MM') -> bytes:
+    """Build EXIF bytes with IFD0 ASCII, Orientation, EXIF SubIFD, Interop, and GPS."""
+    import struct
+
+    endian = '<' if byte_order == 'II' else '>'
+
+    def _entry(tag: int, typ: int, cnt: int, val_bytes: bytes) -> bytes:
+        return struct.pack(endian + 'HHI', tag, typ, cnt) + val_bytes
+
+    def _pack_offset(off: int) -> bytes:
+        return struct.pack(endian + 'I', off)
+
+    def _build_ifd(entries: list[tuple[int, int, int, bytes]], base_off: int) -> tuple[bytes, int]:
+        entries_sorted = sorted(entries, key=lambda item: item[0])
+        out = bytearray(struct.pack(endian + 'H', len(entries_sorted)))
+        for tag, typ, cnt, val_bytes in entries_sorted:
+            out.extend(_entry(tag, typ, cnt, val_bytes))
+        out.extend(struct.pack(endian + 'I', 0))
+        return bytes(out), base_off + len(out)
+
+    data_buf = bytearray()
+    header_size = 8
+
+    def _alloc(payload: bytes) -> int:
+        if len(data_buf) % 2:
+            data_buf.append(0)
+        off = header_size + len(data_buf)
+        data_buf.extend(payload)
+        return off
+
+    dt_orig = b'1939:03:01 12:00:00\x00'
+    make = b'Kodak\x00'
+    exp_time = struct.pack(endian + 'II', 1, 125)
+    fnumber = struct.pack(endian + 'II', 56, 10)
+    iso_val = struct.pack(endian + 'H', 200).ljust(4, b'\x00')
+    gps_lat = struct.pack(endian + 'IIIIII', 29, 1, 25, 1, 27, 1)
+    gps_lon = struct.pack(endian + 'IIIIII', 98, 1, 29, 1, 37, 1)
+
+    dt_off = _alloc(dt_orig)
+    make_off = _alloc(make)
+    exp_off = _alloc(exp_time)
+    fn_off = _alloc(fnumber)
+    lat_off = _alloc(gps_lat)
+    lon_off = _alloc(gps_lon)
+
+    interop_bytes, next_off = _build_ifd(
+        [(1, 2, 4, b'R98\x00')], header_size + len(data_buf)
+    )
+    interop_off = header_size + len(data_buf)
+    data_buf.extend(interop_bytes)
+
+    exif_sub_off = next_off
+    exif_sub_bytes, next_off = _build_ifd(
+        [
+            (33434, 5, 1, _pack_offset(exp_off)),
+            (33437, 5, 1, _pack_offset(fn_off)),
+            (34855, 3, 1, iso_val),
+            (36867, 2, len(dt_orig), _pack_offset(dt_off)),
+            (40965, 4, 1, _pack_offset(interop_off)),
+        ],
+        exif_sub_off,
+    )
+    data_buf.extend(exif_sub_bytes)
+
+    gps_off = next_off
+    gps_bytes, next_off = _build_ifd(
+        [
+            (1, 2, 2, b'N\x00\x00\x00'),
+            (2, 5, 3, _pack_offset(lat_off)),
+            (3, 2, 2, b'W\x00\x00\x00'),
+            (4, 5, 3, _pack_offset(lon_off)),
+        ],
+        gps_off,
+    )
+    data_buf.extend(gps_bytes)
+
+    ifd0_off = next_off
+    ifd0_bytes, _ = _build_ifd(
+        [
+            (271, 2, len(make), _pack_offset(make_off)),
+            (274, 3, 1, struct.pack(endian + 'H', 6).ljust(4, b'\x00')),
+            (34665, 4, 1, _pack_offset(exif_sub_off)),
+            (34853, 4, 1, _pack_offset(gps_off)),
+        ],
+        ifd0_off,
+    )
+    data_buf.extend(ifd0_bytes)
+
+    prefix = b'II' if byte_order == 'II' else b'MM'
+    return b'Exif\x00\x00' + prefix + struct.pack(endian + 'HI', 42, ifd0_off) + bytes(data_buf)
+
+
+@pytest.mark.parametrize('src_order', ['II', 'MM'])
+@pytest.mark.parametrize('dst_order', ['II', 'MM'])
+def test_16bit_tiff_preserves_exif_subifd_and_gps_across_endianness(src_order, dst_order):
+    import struct
+
+    exif_blob = _make_full_exif_bytes(src_order)
+    # Build minimal valid target TIFF with matching dst_order
+    dst_endian = '<' if dst_order == 'II' else '>'
+    ifd0_off = 8
+    header = (b'II' if dst_order == 'II' else b'MM') + struct.pack(dst_endian + 'HI', 42, ifd0_off)
+    ifd0 = (
+        struct.pack(dst_endian + 'H', 1)
+        + struct.pack(dst_endian + 'HHII', 256, 4, 1, 16)
+        + struct.pack(dst_endian + 'I', 0)
+    )
+    patched, exif_ok, _xmp_ok, _iptc_ok = archival.inject_tiff_metadata(
+        header + ifd0,
+        exif_bytes=exif_blob,
+    )
+    assert exif_ok is True
+
+    # Confirm 34665 and 34853 are stored as TIFF LONG (type 4, count 1) in IFD0
+    parsed = archival._parse_tiff_header(patched)
+    assert parsed is not None
+    endian, new_ifd_off = parsed
+    n_entries = struct.unpack_from(endian + 'H', patched, new_ifd_off)[0]
+    ifd0_map = {}
+    for i in range(n_entries):
+        tag, typ, cnt, val = struct.unpack_from(endian + 'HHII', patched, new_ifd_off + 2 + i * 12)
+        ifd0_map[tag] = (typ, cnt, val)
+    assert ifd0_map[34665][:2] == (4, 1)
+    assert ifd0_map[34853][:2] == (4, 1)
+    assert 274 not in ifd0_map
+
+    ex = Image.Exif()
+    ex.load(patched)
+    assert 274 not in ex
+    assert ex.get(271) == 'Kodak'
+    exif_sub = ex.get_ifd(34665)
+    assert exif_sub[36867] == '1939:03:01 12:00:00'
+    assert float(exif_sub[33434]) == pytest.approx(1.0 / 125.0, abs=1e-6)
+    assert float(exif_sub[33437]) == pytest.approx(5.6, abs=1e-5)
+    assert exif_sub[34855] == 200
+    assert exif_sub[40965] != 0
+    gps = ex.get_ifd(34853)
+    assert gps[1] == 'N'
+    assert [float(x) for x in gps[2]] == [29.0, 25.0, 27.0]
+    assert gps[3] == 'W'
+    assert [float(x) for x in gps[4]] == [98.0, 29.0, 37.0]
+
+
+def test_16bit_tiff_missing_or_corrupt_subifd_is_safe():
+    img16 = _make_16bit_gradient()
+    # IFD0-only EXIF (no SubIFD 34665 or GPS 34853)
+    pkt = archival.MetadataPacket(exif=_make_exif_bytes(with_orientation=True))
+    out = archival.encode_archival_image(img16, '.tiff', bit_depth=16, metadata=pkt)
+    assert out.exif_embedded is True
+    with Image.open(io.BytesIO(out.data)) as im:
+        ex = im.getexif()
+        assert ex.get(306) == '1954:06:21 10:15:00'
+        assert 274 not in ex
+        assert not ex.get_ifd(34665)
+        assert not ex.get_ifd(34853)
+
+    # Full EXIF with SubIFD + GPS through OpenCV 16-bit TIFF encoder end to end
+    full_pkt = archival.MetadataPacket(exif=_make_full_exif_bytes('MM'), xmp=SAMPLE_XMP)
+    out_full = archival.encode_archival_image(img16, '.tiff', bit_depth=16, metadata=full_pkt)
+    dec = cv2.imdecode(np.frombuffer(out_full.data, np.uint8), cv2.IMREAD_UNCHANGED)
+    assert dec.dtype == np.uint16
+    assert np.array_equal(dec, img16)
+    with Image.open(io.BytesIO(out_full.data)) as im:
+        ex = im.getexif()
+        assert ex.get_ifd(34665)[36867] == '1939:03:01 12:00:00'
+        assert ex.get_ifd(34853)[1] == 'N'
+        assert 274 not in ex
+
+    # Truncated SubIFD offset does not raise
+    import struct
+    bad_exif = (
+        b'II' + struct.pack('<HI', 42, 8)
+        + struct.pack('<H', 1)
+        + struct.pack('<HHII', 34665, 4, 1, 9999)
+        + struct.pack('<I', 0)
+    )
+    ok, raw_tiff = cv2.imencode('.tiff', img16)
+    assert ok
+    _patched, exif_ok, _xmp_ok, _iptc_ok = archival.inject_tiff_metadata(
+        raw_tiff.tobytes(), exif_bytes=bad_exif
+    )
+    assert exif_ok is False
+
+
+def test_e2e_post_jobs_tiff16_autotune_preserves_subifd_and_gps(tmp_path, monkeypatch):
+    results = tmp_path / 'results'
+    results.mkdir()
+    folder = tmp_path / 'scans'
+    folder.mkdir()
+    rgb = np.full((32, 32, 3), (120, 150, 190), dtype=np.uint8)
+    src = folder / 'sisters.jpg'
+    Image.fromarray(rgb).save(
+        src,
+        format='JPEG',
+        quality=95,
+        exif=_make_full_exif_bytes('MM'),
+        xmp=SAMPLE_XMP,
+    )
+
+    monkeypatch.setattr(app_main, 'RESULTS_DIR', results)
+    monkeypatch.setattr(app_main, 'JOBS', {})
+    monkeypatch.setattr(app_main, '_active_job_id', None)
+    monkeypatch.setattr(models, 'get_codeformer', lambda: (_NoFaceHelper(), None))
+    monkeypatch.setattr(models, 'get_arcface_evaluator', lambda: None)
+    monkeypatch.setattr(models, 'get_device', lambda: torch.device('cpu'))
+    monkeypatch.setattr(models, 'unload', lambda *a: None)
+    monkeypatch.setattr(pipeline, '_count_faces', lambda _img, _det: 0)
+
+    with TestClient(app_main.app) as client:
+        r = client.post('/jobs', json={
+            'folder': str(folder),
+            'preset': 'balanced',
+            'colorize': False,
+            'output_format': 'tiff',
+            'bit_depth': 16,
+            'auto_tune_w': True,
+        })
+        assert r.status_code == 200
+        job_id = r.json()['job_id']
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            st = client.get('/status', params={'job_id': job_id}).json()['job']
+            if st['status'] in ('done', 'error'):
+                break
+            time.sleep(0.05)
+        assert st['status'] == 'done'
+        out_path = results / job_id / 'restored' / st['results'][0]['output']
+        assert out_path.suffix == '.tiff'
+        dec = cv2.imdecode(np.fromfile(str(out_path), np.uint8), cv2.IMREAD_UNCHANGED)
+        assert dec.dtype == np.uint16
+        with Image.open(out_path) as im:
+            ex = im.getexif()
+            assert 274 not in ex
+            assert ex.get_ifd(34665)[36867] == '1939:03:01 12:00:00'
+            assert ex.get_ifd(34853)[3] == 'W'
+            assert b'Drawer-07' in im.tag_v2[700]

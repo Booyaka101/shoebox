@@ -1,12 +1,32 @@
 # PROGRESS — shoebox
 
-Status: **v1.0.7 ready for release.** (2026-12-04)
+Status: **v1.2.0 ready for release.** (2027-01-01)
 
 ## Published
 
 - Repo: https://github.com/Booyaka101/shoebox (public, master default branch)
-- Release: https://github.com/Booyaka101/shoebox/releases/tag/v1.0.6 with
-  `shoebox-1.0.6.zip` attached (verified: asset listed, not a draft)
+- Release: https://github.com/Booyaka101/shoebox/releases/tag/v1.1.0 with
+  `shoebox-1.1.0.zip` attached (verified: asset listed, not a draft)
+
+## 1.2.0 UI parity, landmark handoff, TIFF SubIFDs, sheet codecs, and /resume
+
+- Added `capabilities` (codec availability and ArcFace ONNX cache status) on
+  `GET /status` and wired all nine v1.1.0 archival and ArcFace options into a
+  collapsible **Archival & Identity QA** section in `web/index.html`, with
+  format/bit-depth, tuned `w_final`, identity drift chips, and similarity scores
+  in gallery cards and lightbox info.
+- Passed projected RetinaFace 5-point landmarks (`helper.all_landmarks_5` +
+  `helper.affine_matrices`) and output crop landmark detection into
+  `qa.tune_face_fidelity()`, falling back safely to `FFHQ_TEMPLATE_512`.
+- Removed `34665`/`34853` from `_TIFF_STRUCTURAL_TAGS` and relocated EXIF SubIFD
+  (34665, plus nested 40965) and GPS IFD (34853) as TIFF LONG entries in 16-bit
+  TIFFs with `II`/`MM` endianness conversion and Orientation stripped.
+- Added `archival.register_optional_codecs()` and called it in `sheet.build()`
+  before `Image.open()`.
+- Guarded `/resume` with `JOBS_LOCK`, enforced the shared 8-job queue cap,
+  handled concurrent delete-vs-resume races, updated `_active_job_id`, and
+  validated effective `w_min <= w_max` in `POST /jobs` and `run_pipeline()`.
+- Tests: 71/71 CPU CI tests passing (13 new regression cases); JS syntax clean.
 
 ## 1.0.7 hardening and live UI polish
 

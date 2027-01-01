@@ -242,7 +242,11 @@ def run_pipeline(
     tune_config = None
     if tune_enabled:
         eff_w_min = float(w) if w_min is None else float(w_min)
-        eff_w_max = max(float(w_max), eff_w_min)
+        eff_w_max = float(w_max)
+        if not (0.0 <= eff_w_min <= eff_w_max <= 1.0):
+            raise ValueError(
+                f'expected 0.0 <= w_min <= w_max <= 1.0, got [{eff_w_min}, {eff_w_max}]'
+            )
         evaluator = (
             identity_evaluator
             if identity_evaluator is not None
@@ -426,6 +430,66 @@ def _sweep_stopped(infos, paused, cancelled):
                 info['status'] = 'cancelled'
 
 
+def _project_face_landmarks_5(helper, idx: int) -> np.ndarray | None:
+    """Project detected 5-point landmarks into cropped_faces[idx] coordinates.
+
+    Returns None when landmarks or the affine warp matrix are absent or invalid
+    so ArcFace alignment falls back cleanly to FFHQ_TEMPLATE_512.
+    """
+    all_lm = getattr(helper, 'all_landmarks_5', None)
+    matrices = getattr(helper, 'affine_matrices', None)
+    if not all_lm or not matrices or idx >= len(all_lm) or idx >= len(matrices):
+        return None
+    lm = all_lm[idx]
+    mat = matrices[idx]
+    if lm is None or mat is None:
+        return None
+    lm_arr = np.asarray(lm, dtype=np.float64)
+    mat_arr = np.asarray(mat, dtype=np.float64)
+    if lm_arr.shape != (5, 2) or mat_arr.shape != (2, 3):
+        return None
+    if not (np.all(np.isfinite(lm_arr)) and np.all(np.isfinite(mat_arr))):
+        return None
+    ones = np.ones((5, 1), dtype=np.float64)
+    projected = (np.hstack([lm_arr, ones]) @ mat_arr.T).astype(np.float32)
+    return projected if np.all(np.isfinite(projected)) else None
+
+
+def _detect_crop_landmarks_5(
+    detector,
+    face_bgr: np.ndarray,
+    fallback: np.ndarray | None,
+) -> np.ndarray | None:
+    """Detect 5-point landmarks on a restored face crop, falling back cleanly."""
+    if detector is None or not hasattr(detector, 'detect_faces'):
+        return fallback
+    try:
+        import torch
+
+        with torch.no_grad():
+            bboxes = detector.detect_faces(face_bgr)
+        if bboxes is None or len(bboxes) == 0:
+            return fallback
+        valid = [
+            b for b in bboxes
+            if len(b) >= 15 and float(np.linalg.norm([b[6] - b[8], b[7] - b[9]])) >= 5
+        ]
+        if not valid:
+            return fallback
+        h, w = face_bgr.shape[:2]
+        cx, cy = w * 0.5, h * 0.5
+        best = min(
+            valid,
+            key=lambda b: ((b[0] + b[2]) * 0.5 - cx) ** 2 + ((b[1] + b[3]) * 0.5 - cy) ** 2,
+        )
+        lm = np.array([[best[i], best[i + 1]] for i in range(5, 15, 2)], dtype=np.float32)
+        if lm.shape == (5, 2) and np.all(np.isfinite(lm)):
+            return lm
+    except Exception as err:
+        log.debug('output crop landmark detection failed; reusing input landmarks: %s', err)
+    return fallback
+
+
 def _infer_codeformer_face(net, cropped_face_t, w_val: float, device):
     """Run a single CodeFormer forward pass on one normalized face tensor."""
     import torch
@@ -475,6 +539,13 @@ def _restore_one(info, helper, net, bg, device, w, upscale_bg, tune_config=None)
         cropped_face_t = cropped_face_t.unsqueeze(0).to(device)
         try:
             if tune_config is not None and evaluator is not None:
+                lm_in = _project_face_landmarks_5(helper, idx)
+                lm_out_fn = (
+                    (lambda cand, det=helper.face_detector, fb=lm_in:
+                        _detect_crop_landmarks_5(det, cand, fb))
+                    if lm_in is not None and getattr(helper, 'face_detector', None) is not None
+                    else None
+                )
                 tuned = qa.tune_face_fidelity(
                     cropped_face,
                     lambda w_try, t=cropped_face_t: _infer_codeformer_face(net, t, w_try, device),
@@ -484,6 +555,8 @@ def _restore_one(info, helper, net, bg, device, w, upscale_bg, tune_config=None)
                     threshold=tune_config['threshold'],
                     max_steps=tune_config['max_steps'],
                     strategy=tune_config['strategy'],
+                    landmarks_in=lm_in,
+                    landmarks_out_fn=lm_out_fn,
                 )
                 restored_face = tuned.pop('restored_face')
                 tuned['face_index'] = idx

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0 - 2027-01-01
+
+Web UI parity for v1.1.0 archival and ArcFace controls, plus landmark, 16-bit TIFF SubIFD, contact-sheet codec, and `/resume` fixes.
+
+- **Web UI archival and ArcFace controls**: Exposed `capabilities` (`codecs` for `jpeg`, `png`, `tiff`, `avif`, `jxl` plus `arcface_available` and `arcface_model`) on `GET /status`. Added a collapsible **Archival & Identity QA** section under Step 1 in `web/index.html` with codec/ArcFace availability badges, `output_format`, `bit_depth` (8/16-bit enabled for PNG/TIFF), `preserve_xmp`, `fallback_on_missing_codec`, `auto_tune_w`, and conditional `identity_threshold`, `w_min`, `w_max`, and `tune_max_steps` inputs wired into `POST /jobs`. Gallery cards and lightbox info now display output format/bit-depth, tuned `w_final`, identity drift chips, and minimum cosine similarity.
+- **5-point landmark handoff to ArcFace auto-tuning**: Projected `helper.all_landmarks_5[idx]` through `helper.affine_matrices[idx]` into cropped face coordinates via `_project_face_landmarks_5`, and detected restored-crop landmarks via `_detect_crop_landmarks_5` when `helper.face_detector` is available. Falls back cleanly to `FFHQ_TEMPLATE_512` when landmarks or affine matrices are absent or invalid.
+- **16-bit TIFF EXIF SubIFD and GPS preservation**: Removed tags `34665` and `34853` from `_TIFF_STRUCTURAL_TAGS`, parsed TIFF headers via `_parse_tiff_header`, and relocated EXIF SubIFD (`34665`, including `DateTimeOriginal`, `ExposureTime`, `FNumber`, `ISOSpeedRatings`, and nested `40965`) and GPS IFD (`34853`) as TIFF LONG (type 4, count 1) IFD0 entries with `II`/`MM` byte-order conversion and `Orientation` (`274`) stripped.
+- **Contact-sheet optional codec support**: Added `archival.register_optional_codecs()` (checking both `Image.OPEN` and `Image.SAVE`) and called it at the top of `sheet.build()` so AVIF/JXL outputs render thumbnails when optional Pillow plugins are installed.
+- **`/resume` concurrency and `w_min`/`w_max` validation**: Extracted `MAX_QUEUED_JOBS = 8` and `_check_queue_cap()`, guarded `/resume` state transitions, delete checks, and saves under `JOBS_LOCK`, updated `_active_job_id` on resume, and validated effective `w_min` (preset `w` when `w_min` is `null`) against `w_max` in `POST /jobs` and `pipeline.run_pipeline()` instead of silently clamping `w_max`.
+- Tests: 71/71 CPU CI tests passing (67 API/ArcFace/archival/Immich + 4 pipeline unit tests; 13 new regression cases over v1.1.0).
+
 ## 1.1.0 - 2026-12-20
 
 Closed-loop 5-point ArcFace fidelity auto-tuning and lossless XMP 16-bit archival output.

@@ -389,3 +389,105 @@ def test_pipeline_unavailable_arcface_weights_falls_back_cleanly(tmp_path, monke
     assert meta['w_final'] == 0.5
     assert meta['identity_qa']['status'] == 'unavailable'
     assert qa.IDENTITY_DRIFT not in meta['flags']
+
+
+def test_pipeline_passes_projected_5pt_landmarks_to_tune_face_fidelity(tmp_path, monkeypatch):
+    img = np.full((128, 128, 3), (40, 150, 220), dtype=np.uint8)
+    src = tmp_path / 'landmarks.jpg'
+    cv2.imwrite(str(src), img)
+
+    raw_lm = np.array(
+        [[20.0, 30.0], [60.0, 30.0], [40.0, 50.0], [25.0, 70.0], [55.0, 70.0]],
+        dtype=np.float32,
+    )
+    affine = np.array([[2.0, 0.0, 10.0], [0.0, 2.0, 15.0]], dtype=np.float32)
+    expected_in = np.array(
+        [[50.0, 75.0], [130.0, 75.0], [90.0, 115.0], [60.0, 155.0], [120.0, 155.0]],
+        dtype=np.float32,
+    )
+    det_out_lm = expected_in + 3.0
+
+    class _SpyDetector:
+        def detect_faces(self, _crop):
+            row = [0.0, 0.0, 200.0, 200.0, 0.99]
+            for x, y in det_out_lm:
+                row.extend([float(x), float(y)])
+            return np.array([row], dtype=np.float32)
+
+    helper = _MockTwoFaceHelper([np.full((256, 256, 3), 120, dtype=np.uint8)])
+    helper.all_landmarks_5 = [raw_lm]
+    helper.affine_matrices = [affine]
+    helper.face_detector = _SpyDetector()
+    net = _BlendingCodeFormerNet(drift_per_face=[0.1, 0.1])
+
+    captured = {}
+
+    class _SpyEvaluator:
+        backend_name = 'spy'
+
+        def similarity(self, _orig, _rest, landmarks_in=None, landmarks_out=None):
+            captured['landmarks_in'] = landmarks_in
+            captured['landmarks_out'] = landmarks_out
+            return 0.95
+
+    monkeypatch.setattr(models, 'get_codeformer', lambda: (helper, net))
+    monkeypatch.setattr(models, 'get_device', lambda: torch.device('cpu'))
+    monkeypatch.setattr(models, 'unload', lambda *a: None)
+    monkeypatch.setattr(pipeline, '_count_faces', lambda _img, _det: 1)
+
+    pipeline.run_pipeline(
+        [src],
+        'low',
+        colorize=False,
+        upscale_bg=False,
+        sink=lambda *args: None,
+        auto_tune_w=True,
+        identity_evaluator=_SpyEvaluator(),
+    )
+    assert np.allclose(captured['landmarks_in'], expected_in, atol=1e-4)
+    assert np.allclose(captured['landmarks_out'], det_out_lm, atol=1e-4)
+
+    # Without helper.all_landmarks_5, falls back cleanly to None (FFHQ_TEMPLATE_512)
+    helper_no_lm = _MockTwoFaceHelper([np.full((256, 256, 3), 120, dtype=np.uint8)])
+    monkeypatch.setattr(models, 'get_codeformer', lambda: (helper_no_lm, net))
+    captured.clear()
+    pipeline.run_pipeline(
+        [src],
+        'low',
+        colorize=False,
+        upscale_bg=False,
+        sink=lambda *args: None,
+        auto_tune_w=True,
+        identity_evaluator=_SpyEvaluator(),
+    )
+    assert captured['landmarks_in'] is None
+    assert captured['landmarks_out'] is None
+
+
+def test_project_face_landmarks_5_rejects_invalid_shapes():
+    class _BadHelper:
+        all_landmarks_5 = [np.zeros((3, 2), dtype=np.float32)]
+        affine_matrices = [np.eye(2, 3, dtype=np.float32)]
+
+    assert pipeline._project_face_landmarks_5(_BadHelper(), 0) is None
+    assert pipeline._project_face_landmarks_5(_BadHelper(), 1) is None
+
+    _BadHelper.all_landmarks_5 = [np.full((5, 2), np.nan, dtype=np.float32)]
+    assert pipeline._project_face_landmarks_5(_BadHelper(), 0) is None
+
+
+def test_pipeline_rejects_effective_w_min_above_w_max(tmp_path, monkeypatch):
+    src = tmp_path / 'a.jpg'
+    cv2.imwrite(str(src), np.full((16, 16, 3), 100, dtype=np.uint8))
+    monkeypatch.setattr(models, 'get_arcface_evaluator', lambda: None)
+    with pytest.raises(ValueError, match='w_min <= w_max'):
+        pipeline.run_pipeline(
+            [src],
+            'max',
+            colorize=False,
+            upscale_bg=False,
+            sink=lambda *args: None,
+            auto_tune_w=True,
+            w_min=None,
+            w_max=0.8,
+        )
