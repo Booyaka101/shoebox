@@ -86,11 +86,41 @@ _PHOTOSHOP_PREFIX = b'Photoshop 3.0\x00'
 # Structural TIFF tags that must never be overwritten when copying EXIF tags.
 _TIFF_STRUCTURAL_TAGS = {
     254, 255, 256, 257, 258, 259, 262, 266, 273, 274, 277, 278, 279,
-    284, 317, 320, 322, 323, 324, 325, 338, 339, 34665, 34853,
+    284, 317, 320, 322, 323, 324, 325, 338, 339,
 }
 
 # Safe baseline EXIF IFD0 ASCII tags to preserve in 16-bit TIFF IFD0.
 _TIFF_EXIF_ASCII_TAGS = (270, 271, 272, 305, 306, 315, 33432)
+
+# Pointer tags copied as relocated TIFF LONG SubIFDs into 16-bit TIFF IFD0.
+_TIFF_SUBIFD_TAGS = (34665, 34853)
+_TIFF_INTEROP_TAG = 40965
+
+_TIFF_TYPE_SIZES = {
+    1: 1,   # BYTE
+    2: 1,   # ASCII
+    3: 2,   # SHORT
+    4: 4,   # LONG
+    5: 8,   # RATIONAL
+    6: 1,   # SBYTE
+    7: 1,   # UNDEFINED
+    8: 2,   # SSHORT
+    9: 4,   # SLONG
+    10: 8,  # SRATIONAL
+    11: 4,  # FLOAT
+    12: 8,  # DOUBLE
+}
+
+_TIFF_TYPE_SWAP_FMT = {
+    3: ('H', 2),
+    4: ('I', 4),
+    5: ('II', 8),
+    8: ('h', 2),
+    9: ('i', 4),
+    10: ('ii', 8),
+    11: ('f', 4),
+    12: ('d', 8),
+}
 
 
 class CodecUnavailableError(RuntimeError):
@@ -134,18 +164,25 @@ def mime_type_for_path(path: Path) -> str:
 
 def _try_register_optional_codec(fmt: str) -> None:
     """Attempt lazy import of optional Pillow codec plugins without failing."""
-    if fmt == 'AVIF' and 'AVIF' not in Image.SAVE:
+    if fmt == 'AVIF' and ('AVIF' not in Image.SAVE or 'AVIF' not in Image.OPEN):
         for mod_name in ('pillow_avif',):
             try:
                 __import__(mod_name)
             except ImportError:
                 continue
-    elif fmt == 'JXL' and 'JXL' not in Image.SAVE:
+    elif fmt == 'JXL' and ('JXL' not in Image.SAVE or 'JXL' not in Image.OPEN):
         for mod_name in ('pillow_jxl', 'jxlpy'):
             try:
                 __import__(mod_name)
             except ImportError:
                 continue
+
+
+def register_optional_codecs() -> None:
+    """Initialize Pillow and attempt lazy registration of optional AVIF/JXL plugins."""
+    Image.init()
+    for fmt in ('AVIF', 'JXL'):
+        _try_register_optional_codec(fmt)
 
 
 def codec_available(fmt_or_ext: str) -> bool:
@@ -605,6 +642,132 @@ def _extract_exif_ascii_tags(exif_bytes: bytes) -> dict[int, bytes]:
     return tags
 
 
+def _parse_tiff_header(blob: bytes) -> tuple[str, int] | None:
+    """Parse TIFF byte order and IFD0 offset, returning None on invalid headers."""
+    if len(blob) < 8 or blob[:2] not in (b'II', b'MM'):
+        return None
+    endian = '<' if blob[:2] == b'II' else '>'
+    magic, ifd_off = struct.unpack(endian + 'HI', blob[2:8])
+    if magic != 42 or ifd_off + 2 > len(blob):
+        return None
+    return endian, ifd_off
+
+
+def _swap_tiff_values(payload: bytes, tiff_type: int, src_endian: str, dst_endian: str) -> bytes:
+    """Convert typed TIFF value bytes between little-endian and big-endian order."""
+    if src_endian == dst_endian or tiff_type not in _TIFF_TYPE_SWAP_FMT:
+        return payload
+    fmt, unit_bytes = _TIFF_TYPE_SWAP_FMT[tiff_type]
+    if len(payload) % unit_bytes != 0:
+        return payload
+    out = bytearray(len(payload))
+    for off in range(0, len(payload), unit_bytes):
+        vals = struct.unpack_from(src_endian + fmt, payload, off)
+        struct.pack_into(dst_endian + fmt, out, off, *vals)
+    return bytes(out)
+
+
+def _relocate_tiff_ifd(
+    src: bytes,
+    src_endian: str,
+    src_ifd_off: int,
+    dst_buf: bytearray,
+    dst_endian: str,
+    visited: set[int],
+    nested_pointer_tags: tuple[int, ...] = (),
+) -> int | None:
+    """Copy a TIFF SubIFD into dst_buf with relocated offsets and target endianness."""
+    if src_ifd_off in visited or src_ifd_off + 2 > len(src):
+        return None
+    visited.add(src_ifd_off)
+    num_entries = struct.unpack_from(src_endian + 'H', src, src_ifd_off)[0]
+    if num_entries == 0 or src_ifd_off + 2 + num_entries * 12 > len(src):
+        return None
+
+    relocated: list[tuple[int, int, int, int]] = []
+    for i in range(num_entries):
+        pos = src_ifd_off + 2 + i * 12
+        tag, typ, cnt = struct.unpack_from(src_endian + 'HHI', src, pos)
+        raw_val = src[pos + 8:pos + 12]
+        if tag == ORIENTATION_TAG or cnt == 0:
+            continue
+        if tag in nested_pointer_tags:
+            if cnt == 1 and typ in (3, 4):
+                fmt = 'H' if typ == 3 else 'I'
+                child_off = struct.unpack_from(src_endian + fmt, raw_val, 0)[0]
+                new_child = _relocate_tiff_ifd(
+                    src, src_endian, child_off, dst_buf, dst_endian, visited, ()
+                )
+                if new_child is not None:
+                    relocated.append((tag, 4, 1, new_child))
+            continue
+
+        unit_size = _TIFF_TYPE_SIZES.get(typ)
+        if unit_size is None:
+            continue
+        total_bytes = unit_size * cnt
+        if total_bytes <= 4:
+            payload = _swap_tiff_values(raw_val[:total_bytes], typ, src_endian, dst_endian)
+            val_int = struct.unpack(dst_endian + 'I', payload.ljust(4, b'\x00'))[0]
+        else:
+            src_val_off = struct.unpack(src_endian + 'I', raw_val)[0]
+            if src_val_off + total_bytes > len(src):
+                continue
+            payload = _swap_tiff_values(
+                src[src_val_off:src_val_off + total_bytes], typ, src_endian, dst_endian
+            )
+            if len(dst_buf) % 2:
+                dst_buf.append(0)
+            val_int = len(dst_buf)
+            dst_buf.extend(payload)
+        relocated.append((tag, typ, cnt, val_int))
+
+    if not relocated:
+        return None
+    if len(dst_buf) % 2:
+        dst_buf.append(0)
+    new_ifd_off = len(dst_buf)
+    relocated.sort(key=lambda item: item[0])
+    dst_buf.extend(struct.pack(dst_endian + 'H', len(relocated)))
+    for tag, typ, cnt, val in relocated:
+        dst_buf.extend(struct.pack(dst_endian + 'HHII', tag, typ, cnt, val))
+    dst_buf.extend(struct.pack(dst_endian + 'I', 0))
+    return new_ifd_off
+
+
+def _relocate_exif_subifds(
+    exif_bytes: bytes,
+    dst_buf: bytearray,
+    dst_endian: str,
+) -> dict[int, int]:
+    """Extract and relocate EXIF SubIFD (34665) and GPS IFD (34853) from EXIF bytes."""
+    raw = exif_bytes[6:] if exif_bytes.startswith(b'Exif\x00\x00') else exif_bytes
+    header = _parse_tiff_header(raw)
+    if header is None:
+        return {}
+    src_endian, ifd0_off = header
+    num_entries = struct.unpack_from(src_endian + 'H', raw, ifd0_off)[0]
+    if ifd0_off + 2 + num_entries * 12 > len(raw):
+        return {}
+
+    visited: set[int] = {ifd0_off}
+    subifd_offsets: dict[int, int] = {}
+    for i in range(num_entries):
+        pos = ifd0_off + 2 + i * 12
+        tag, typ, cnt = struct.unpack_from(src_endian + 'HHI', raw, pos)
+        if tag not in _TIFF_SUBIFD_TAGS or cnt != 1 or typ not in (3, 4):
+            continue
+        fmt = 'H' if typ == 3 else 'I'
+        src_sub_off = struct.unpack_from(src_endian + fmt, raw, pos + 8)[0]
+        nested = (_TIFF_INTEROP_TAG,) if tag == 34665 else ()
+        new_off = _relocate_tiff_ifd(
+            raw, src_endian, src_sub_off, dst_buf, dst_endian, visited, nested
+        )
+        if new_off is not None:
+            subifd_offsets[tag] = new_off
+    return subifd_offsets
+
+
 def inject_tiff_metadata(
     tiff_bytes: bytes,
     *,
@@ -613,18 +776,15 @@ def inject_tiff_metadata(
     iptc_bytes: bytes | None = None,
     icc_profile: bytes | None = None,
 ) -> tuple[bytes, bool, bool, bool]:
-    """Append XMP (700), IPTC (33723), ICC (34675), and safe EXIF tags to a TIFF IFD0.
+    """Append XMP (700), IPTC (33723), ICC (34675), EXIF ASCII, and SubIFD/GPS tags.
 
     Preserves 16-bit (or 8-bit) pixel strips verbatim without recompression.
     Returns `(patched_bytes, exif_embedded, xmp_embedded, iptc_embedded)`.
     """
-    if len(tiff_bytes) < 8 or tiff_bytes[:2] not in (b'II', b'MM'):
+    header = _parse_tiff_header(tiff_bytes)
+    if header is None:
         return tiff_bytes, False, False, False
-
-    endian = '<' if tiff_bytes[:2] == b'II' else '>'
-    magic, ifd_off = struct.unpack(endian + 'HI', tiff_bytes[2:8])
-    if magic != 42 or ifd_off + 2 > len(tiff_bytes):
-        return tiff_bytes, False, False, False
+    endian, ifd_off = header
 
     num_entries = struct.unpack(endian + 'H', tiff_bytes[ifd_off:ifd_off + 2])[0]
     ifd_end = ifd_off + 2 + num_entries * 12
@@ -661,6 +821,10 @@ def inject_tiff_metadata(
         ascii_tags = _extract_exif_ascii_tags(exif_bytes)
         for tag_id, encoded in ascii_tags.items():
             _put_bytes_tag(tag_id, 2, encoded)
+            exif_embedded = True
+        subifd_offsets = _relocate_exif_subifds(exif_bytes, buf, endian)
+        for sub_tag, sub_off in subifd_offsets.items():
+            entries[sub_tag] = (4, 1, sub_off)
             exif_embedded = True
 
     if xmp_bytes:

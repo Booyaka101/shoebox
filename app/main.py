@@ -58,9 +58,35 @@ app = FastAPI(title='shoebox', version=__version__, lifespan=lifespan,
 
 JOBS = {}            # job_id -> job dict (also mirrored to job.json)
 JOBS_LOCK = threading.Lock()
+MAX_QUEUED_JOBS = 8
 _active_job_id = None
 _job_queue: queue.Queue = queue.Queue()
 _worker_started = False
+
+
+def _check_queue_cap() -> int:
+    """Enforce the active queue cap; caller must hold JOBS_LOCK."""
+    active_count = sum(1 for j in JOBS.values() if j['status'] in ('queued', 'running'))
+    if active_count >= MAX_QUEUED_JOBS:
+        raise HTTPException(
+            409,
+            f'too many queued jobs ({MAX_QUEUED_JOBS}) - resume or delete some first',
+        )
+    return active_count
+
+
+def _capabilities_payload() -> dict:
+    """Report available archival codecs and local ArcFace cache status."""
+    codecs = {
+        fmt: archival.codec_available(fmt)
+        for fmt in ('jpeg', 'png', 'tiff', 'avif', 'jxl')
+    }
+    arcface_path = qa.find_arcface_model_path()
+    return {
+        'codecs': codecs,
+        'arcface_available': arcface_path is not None,
+        'arcface_model': arcface_path.name if arcface_path is not None else None,
+    }
 
 
 def _ensure_worker():
@@ -354,8 +380,12 @@ def create_job(req: JobRequest):
         )
     if req.bit_depth not in (8, 16):
         raise HTTPException(400, 'bit_depth must be 8 or 16')
-    if req.w_min is not None and req.w_min > req.w_max:
-        raise HTTPException(400, 'w_min must be <= w_max')
+    effective_w_min = pipeline.PRESETS[req.preset]['w'] if req.w_min is None else req.w_min
+    if effective_w_min > req.w_max:
+        raise HTTPException(
+            400,
+            f'effective w_min ({effective_w_min}) must be <= w_max ({req.w_max})',
+        )
     if not archival.codec_available(out_fmt) and not req.fallback_on_missing_codec:
         raise HTTPException(
             400,
@@ -363,9 +393,7 @@ def create_job(req: JobRequest):
             'Pillow codec plugin or enable fallback_on_missing_codec',
         )
     with JOBS_LOCK:
-        running = [j for j in JOBS.values() if j['status'] in ('queued', 'running')]
-        if len(running) >= 8:
-            raise HTTPException(409, 'too many queued jobs (8) - resume or delete some first')
+        queued_behind = _check_queue_cap()
         job = {
             'id': time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6],
             'folder': str(folder),
@@ -396,7 +424,6 @@ def create_job(req: JobRequest):
         }
         JOBS[job['id']] = job
         _active_job_id = job['id']
-        queued_behind = len(running)
     job_dir = _job_dir(job['id'])
     _save_job(job, job_dir)
     _job_queue.put((job, job_dir))
@@ -415,6 +442,7 @@ def status(job_id: str = None):
         'device': models.device_name(),
         'device_warning': models.device_warning(),
         'downloading': models.download_status(),
+        'capabilities': _capabilities_payload(),
         'job': job,
     }
     return JSONResponse(payload)
@@ -529,29 +557,35 @@ def pause(req: PauseRequest):
 
 @app.post('/resume')
 def resume(req: PauseRequest):
+    global _active_job_id
     job = _get_job(req.job_id)
-    if job['status'] not in ('paused', 'interrupted'):
-        raise HTTPException(409, f'cannot resume a {job["status"]} job')
-    if not job.get('remaining'):
-        # interrupted by a crash or restart: outstanding = sources with no
-        # result and no skip record
-        folder = Path(job['folder'])
-        handled = ({r['name'] for r in job.get('results', [])}
-                   | {s['name'] for s in job.get('skipped', [])}
-                   | set(job.get('cancelled', [])))
-        job['remaining'] = [p.name for p in pipeline.find_images(folder)
-                            if p.name not in handled]
-    if not job['remaining']:
-        raise HTTPException(400, 'nothing left to resume — every photo was processed')
-    job['status'] = 'queued'
-    job['stage'] = 'queued'
-    job['pause'] = {'flag': False}
-    job['cancel'] = {'flag': False}
-    job['finished'] = None
-    _save_job(job)
-    _job_queue.put((job, _job_dir(job['id'])))
+    with JOBS_LOCK:
+        if job['status'] not in ('paused', 'interrupted'):
+            raise HTTPException(409, f'cannot resume a {job["status"]} job')
+        _check_queue_cap()
+        if not job.get('remaining'):
+            # interrupted by a crash or restart: outstanding = sources with no
+            # result and no skip record
+            folder = Path(job['folder'])
+            handled = ({r['name'] for r in job.get('results', [])}
+                       | {s['name'] for s in job.get('skipped', [])}
+                       | set(job.get('cancelled', [])))
+            job['remaining'] = [p.name for p in pipeline.find_images(folder)
+                                if p.name not in handled]
+        if not job['remaining']:
+            raise HTTPException(400, 'nothing left to resume — every photo was processed')
+        job['status'] = 'queued'
+        job['stage'] = 'queued'
+        job['pause'] = {'flag': False}
+        job['cancel'] = {'flag': False}
+        job['finished'] = None
+        _active_job_id = job['id']
+        job_dir = _job_dir(job['id'])
+        remaining_count = len(job['remaining'])
+        _save_job(job, job_dir)
+    _job_queue.put((job, job_dir))
     return {'job_id': job['id'], 'status': 'queued',
-            'remaining': len(job['remaining'])}
+            'remaining': remaining_count}
 
 
 class DeleteRequest(BaseModel):
