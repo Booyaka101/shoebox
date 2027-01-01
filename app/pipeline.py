@@ -470,17 +470,18 @@ def _detect_crop_landmarks_5(
             bboxes = detector.detect_faces(face_bgr)
         if bboxes is None or len(bboxes) == 0:
             return fallback
+        valid = [
+            b for b in bboxes
+            if len(b) >= 15 and float(np.linalg.norm([b[6] - b[8], b[7] - b[9]])) >= 5
+        ]
+        if not valid:
+            return fallback
         h, w = face_bgr.shape[:2]
         cx, cy = w * 0.5, h * 0.5
         best = min(
-            bboxes,
+            valid,
             key=lambda b: ((b[0] + b[2]) * 0.5 - cx) ** 2 + ((b[1] + b[3]) * 0.5 - cy) ** 2,
         )
-        if len(best) < 15:
-            return fallback
-        eye_dist = float(np.linalg.norm([best[6] - best[8], best[7] - best[9]]))
-        if eye_dist < 5:
-            return fallback
         lm = np.array([[best[i], best[i + 1]] for i in range(5, 15, 2)], dtype=np.float32)
         if lm.shape == (5, 2) and np.all(np.isfinite(lm)):
             return lm

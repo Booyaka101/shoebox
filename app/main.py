@@ -560,6 +560,8 @@ def resume(req: PauseRequest):
     global _active_job_id
     job = _get_job(req.job_id)
     with JOBS_LOCK:
+        if job['id'] not in JOBS:
+            raise HTTPException(404, f'unknown job {req.job_id}')
         if job['status'] not in ('paused', 'interrupted'):
             raise HTTPException(409, f'cannot resume a {job["status"]} job')
         _check_queue_cap()

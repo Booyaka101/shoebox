@@ -618,18 +618,73 @@ def test_resume_enforces_lock_queue_cap_and_updates_active_job(client, tmp_path,
 
 
 def test_contactsheet_registers_optional_codecs_and_handles_missing(tmp_path, monkeypatch):
-    from PIL import Image
+    from PIL import Image, ImageFile
 
+    # 1. Missing codec file is skipped cleanly while writing a valid PDF
     called = []
-    monkeypatch.setattr(sheet.archival, 'register_optional_codecs', lambda: called.append(True))
-
-    good = tmp_path / 'ok.png'
-    Image.new('RGB', (16, 16), (30, 120, 200)).save(good)
-    fake_avif = tmp_path / 'missing_codec.avif'
-    fake_avif.write_bytes(b'not-a-real-avif-without-plugin')
-    out_pdf = tmp_path / 'sheet.pdf'
-
-    pages = sheet.build([good, fake_avif], out_pdf)
+    orig_register = sheet.archival.register_optional_codecs
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            sheet.archival,
+            'register_optional_codecs',
+            lambda: (called.append(True), orig_register()),
+        )
+        good = tmp_path / 'ok.png'
+        Image.new('RGB', (16, 16), (30, 120, 200)).save(good)
+        fake_avif = tmp_path / 'missing_codec.avif'
+        fake_avif.write_bytes(b'not-a-real-avif-without-plugin')
+        out_pdf = tmp_path / 'sheet.pdf'
+        pages = sheet.build([good, fake_avif], out_pdf)
     assert called == [True]
     assert pages == 1
     assert out_pdf.read_bytes()[:5] == b'%PDF-'
+
+    # 2. Lazy optional plugin registration unlocks opening a custom .jxl image
+    opened = []
+    registered = []
+
+    class _FakeJxlImageFile(ImageFile.ImageFile):
+        format = 'JXL'
+        format_description = 'Fake JXL'
+
+        def _open(self):
+            opened.append(True)
+            self._mode = 'RGB'
+            self._size = (16, 16)
+            raw = Image.new('RGB', (16, 16), (200, 90, 40)).tobytes()
+            self.im = Image.core.new('RGB', (16, 16))
+            self.im.frombytes(raw)
+            self.tile = []
+
+    prev_open = Image.OPEN.pop('JXL', None)
+    prev_ext = Image.EXTENSION.pop('.jxl', None)
+    real_try = sheet.archival._try_register_optional_codec
+    try:
+        def _spy_try(fmt):
+            if fmt == 'JXL':
+                registered.append(True)
+                Image.register_open(
+                    'JXL', _FakeJxlImageFile, lambda prefix: prefix.startswith(b'FAKEJXL')
+                )
+                Image.register_extension('JXL', '.jxl')
+            else:
+                real_try(fmt)
+
+        monkeypatch.setattr(sheet.archival, '_try_register_optional_codec', _spy_try)
+        jxl_file = tmp_path / 'sample.jxl'
+        jxl_file.write_bytes(b'FAKEJXL-payload')
+        jxl_pdf = tmp_path / 'sheet_jxl.pdf'
+        pages = sheet.build([jxl_file], jxl_pdf)
+        assert registered == [True]
+        assert opened == [True]
+        assert pages == 1
+        assert jxl_pdf.read_bytes()[:5] == b'%PDF-'
+    finally:
+        if prev_open is None:
+            Image.OPEN.pop('JXL', None)
+        else:
+            Image.OPEN['JXL'] = prev_open
+        if prev_ext is None:
+            Image.EXTENSION.pop('.jxl', None)
+        else:
+            Image.EXTENSION['.jxl'] = prev_ext
