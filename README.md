@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" /><img alt="Quick Start" src=".github/assets/btn-1-light.svg" height="34" /></picture></a>&nbsp;
-  <a href="https://github.com/Booyaka101/shoebox/releases/tag/v1.1.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="Release v1.1.0" src=".github/assets/btn-2-light.svg" height="34" /></picture></a>&nbsp;
+  <a href="https://github.com/Booyaka101/shoebox/releases/tag/v1.2.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="Release v1.2.0" src=".github/assets/btn-2-light.svg" height="34" /></picture></a>&nbsp;
   <a href="#pipeline-and-qa"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" /><img alt="Pipeline and QA" src=".github/assets/btn-3-light.svg" height="34" /></picture></a>
 </p>
 
@@ -83,7 +83,7 @@ Photo-restoration apps either run in the cloud (upload your family photos, hit a
 Double-click `run.bat`. It creates `.venv`, installs PyTorch with CUDA 12.6 (or CPU PyTorch if no NVIDIA GPU is detected) plus the dependencies in `requirements.txt`, starts the app, and opens `http://127.0.0.1:8545` in your browser.
 
 1. Pick or paste the folder of scans (`jpg`, `jpeg`, `png`, `tif`, `tiff`, `bmp`, `webp`).
-2. Choose a preset (`low`, `balanced`, or `max`), whether to colorize black-and-white photos, and whether to upscale the background 2x.
+2. Choose a preset (`low`, `balanced`, or `max`), whether to colorize black-and-white photos, and whether to upscale the background 2x. Expand **Archival & Identity QA** to pick an output format (`auto`, `jpeg`, `png`, `tiff`, `avif`, `jxl`), 8-bit or 16-bit depth (PNG/TIFF), XMP preservation, codec fallback, or ArcFace fidelity auto-tuning.
 3. Click **Start**. Progress tracks the current stage and photo while completed images stream into the gallery.
 4. Review the gallery: drag left/right on any photo to compare, click **View large** (or double-click) for the full-size lightbox, and filter with **All / Clean / Flagged**.
 5. Flagged photos are queued for attention; re-run them at higher fidelity if desired, or leave them as is.
@@ -158,7 +158,12 @@ Flags are advisory so you can review and decide in the gallery:
 
 On an RTX 4090 with the `balanced` preset, colorization, and 2x upscaling enabled, outputs double in size (`724x1024` to `1448x2048`). Across the five LOC sample scans plus one corrupt file (`job 20261003-124214-89d303`), shoebox restored 5 photos, flagged 3 for advisory review (`faces` and/or `sharpness`), and skipped the corrupt file cleanly.
 
-New in **v1.1.0** (`69/69` tests passing):
+New in **v1.2.0** (`71/71` CPU CI tests passing):
+
+- **Web UI parity for archival and ArcFace options**: `GET /status` reports installed codec availability (`jpeg`, `png`, `tiff`, `avif`, `jxl`) and local ArcFace ONNX cache status. Step 1 exposes all nine archival and auto-tuning fields in a collapsible **Archival & Identity QA** panel, and gallery cards plus the lightbox show format/bit-depth, tuned `w_final`, identity drift chips, and minimum cosine similarity.
+- **Landmark alignment, 16-bit TIFF SubIFDs, sheet codecs, and `/resume` safety**: ArcFace auto-tuning receives projected RetinaFace 5-point landmarks (with `FFHQ_TEMPLATE_512` fallback), 16-bit TIFF exports preserve EXIF SubIFD (`34665`) and GPS IFD (`34853`) with `II`/`MM` endianness handling and Orientation stripped, `sheet.build()` registers optional AVIF/JXL Pillow plugins before opening images, `/resume` enforces `JOBS_LOCK` and the 8-job cap while updating `_active_job_id`, and `POST /jobs` rejects effective `w_min > w_max` with HTTP 400.
+
+Previously in **v1.1.0** (`69/69` tests passing):
 
 - **5-point ArcFace fidelity auto-tuning**: Umeyama 5-point similarity alignment (`ARCFACE_TEMPLATE_112`, `FFHQ_TEMPLATE_512`), local-cache-only `w600k_r50.onnx` CPU embedder (`onnxruntime` / OpenCV DNN fallback), and bounded search over CodeFormer fidelity `w` per face with safe fallback and identity-drift flagging.
 - **Lossless XMP metadata and 16-bit archival output**: `app/archival.py` preserves Orientation-stripped EXIF, verbatim XMP XML plus `shoebox:` / `xmpMM:History` restoration provenance (with `.xmp` sidecar fallback), IPTC, and ICC profiles across 8/16-bit PNG, 8/16-bit TIFF, AVIF, and JXL, while keeping default 8-bit JPEG output backwards compatible.
@@ -198,7 +203,7 @@ New in **v1.1.0** (`69/69` tests passing):
 | `bit_depth` | `8` | `8`, `16` | 16-bit supported on archival PNG/TIFF |
 | `auto_tune_w` | `false` | bool | Closed-loop ArcFace fidelity auto-tuning |
 | `identity_threshold` | `0.65` | `0.0..1.0` | Minimum cosine similarity before flagging |
-| `w_min` | `null` | `0.0..1.0` | Lower bound for `w` tuning (must be `<= w_max`) |
+| `w_min` | `null` | `0.0..1.0` | Lower bound for `w` tuning (`null` uses active preset `w`; must be `<= w_max`) |
 | `w_max` | `0.95` | `0.0..1.0` | Upper bound for `w` tuning |
 | `tune_max_steps` | `5` | `1..20` | Max bounded steps per face |
 | `preserve_xmp` | `true` | bool | Preserve XMP XML and write `.xmp` sidecar fallback |
