@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0 - 2027-01-02
+
+Booyaka v3 design system refresh for the local web UI, plus gallery search, theme persistence, metric ledger, and keyboard shortcuts.
+
+- **Pure Paper / Crisp Obsidian theme**: Replaced the legacy dark gold stylesheet in `web/index.html` with Booyaka v3 CSS tokens and Signal Terracotta accents, zero external CDN dependencies, `prefers-color-scheme` detection, `localStorage["booyaka:theme"]` persistence, `?embed=1` mode, and same-origin `postMessage` theme sync. Kept the lightbox always-dark in Crisp Obsidian for accurate color evaluation.
+- **Top Instrument Bar and Metric Ledger**: Added the sticky 46px topbar with the Booyaka101 emblem, section jump tabs (Setup / Review / Export), device telemetry pill, shortcuts popover button, and theme toggle, plus an inline hairline metric ledger tracking job status, restored/flagged/skipped counts, and active job id.
+- **Gallery search and keyboard shortcuts**: Added live filename/flag search in the Review Gallery (`/`), a keyboard shortcuts popover (`?`), `Ctrl+Enter`/`Cmd+Enter` to start jobs, `Escape` dismissal, and lightbox arrow/`Space` handling, along with `aria-selected` filter tabs.
+- **Tactile controls and accessibility polish**: Replaced native checkboxes/select chrome with `.sw-control` switches and custom SVG-chevron selects, kept all 81 existing DOM IDs and API handlers intact, added keyboard focus outlines on `.bit-opt` and the card compare slider, prevented a 1px border shift on the bit-depth toggle, and hid the `/` search badge while focused or non-empty.
+- **Tests**: 71/71 CPU CI tests passing (67 API/ArcFace/archival/Immich + 4 pipeline unit tests).
+
 ## 1.2.0 - 2027-01-01
 
 Web UI parity for v1.1.0 archival and ArcFace controls, plus landmark, 16-bit TIFF SubIFD, contact-sheet codec, and `/resume` fixes.
